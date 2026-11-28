@@ -43,6 +43,7 @@ class LinkedMemoryIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(service.close)
         self.now = datetime(2026, 11, 15, tzinfo=timezone.utc)
         self.personas = {name: "persona" for name in ("a", "b", "c")}
+        self.platforms = {"a": "aiocqhttp", "b": "wechat_native", "c": "aiocqhttp"}
         self.blocked = set()
         self.contexts = {}
         for name in ("a", "b", "c"):
@@ -58,6 +59,10 @@ class LinkedMemoryIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.app = NS(runtime=self.runtime, now=lambda: self.now,
             tasks=NS(check_context_access=lambda *args, **kwargs: Outcome.success(True)),
             memory=NS(writer=NS(access=NS(check=access, policy_for=lambda _: NS(automatic_context=True)))),
+            private_account_link_memory_identity=lambda context: {
+                "owner_bot_id": context.scope.account_id,
+                "platform_name": self.platforms[context.scope.native_scope_id],
+            },
             private_account_link_persona=lambda m: self.personas[m["native_account_id"]],
             private_account_link_resolve=lambda m: self.contexts[m["native_account_id"]])
         self.links = PrivateAccountLinks(self.runtime)
@@ -70,6 +75,7 @@ class LinkedMemoryIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.entry = self.registry.select("read")
         for item in [record("a"), record("b"), record("c"), record("b", identifier="old-b", at=BEFORE),
                      record("b", identifier="other-persona", persona="not-persona")]:
+            item.platform = self.platforms[item.subject.id]
             await self.store.insert_memory(item)
 
     def configure(self, enabled=True, history="since_enabled"):
@@ -89,6 +95,9 @@ class LinkedMemoryIntegrationTests(unittest.IsolatedAsyncioTestCase):
         return await self.registry.invoke(self.entry, "read", self.issue(name))
 
     async def test_default_off_keeps_native_user_memory_separate(self):
+        wrong_platform = record("a", identifier="wrong-platform")
+        wrong_platform.platform = "slack"
+        await self.store.insert_memory(wrong_platform)
         result = await self.read()
         self.assertEqual({"memory-a"}, {i["id"] for i in result["items"]})
 
@@ -193,6 +202,7 @@ class LinkedMemoryIntegrationTests(unittest.IsolatedAsyncioTestCase):
             occurred_at=AFTER)
         item = record("b", identifier="native-legacy", persona="")
         item.memory_type="conversation_summary";item.owner_bot_id="self";item.subject.id="";item.object.id="self"
+        item.platform = "wechat_native"
         item.metadata["source_event_ids"]=[source]
         await self.store.insert_memory(item)
         return source
