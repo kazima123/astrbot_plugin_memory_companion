@@ -93,6 +93,35 @@ async def test_verdict_controls_stable_memory_and_derivatives_within_budget(serv
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('budget', ['hourly', 'lifetime'])
+async def test_exhausted_grounding_budget_keeps_the_unverified_summary_for_review(service, ctx, budget):
+    service.config.raw['memory_summary'] = {
+        'max_retries': 1 if budget == 'lifetime' else 2,
+        'max_calls_per_session_hour': 1,
+        'min_events': 1,
+        'trigger_event_count': 1,
+    }
+    ref = await add_row(service, ctx, '我今天下班后再回来吃饭。')
+    draft = {'summary': '用户今天下班回来吃饭。', 'summary_refs': [ref]}
+    provider = SimpleNamespace(text_chat=AsyncMock(return_value=SimpleNamespace(
+        completion_text=json.dumps(draft, ensure_ascii=False),
+    )))
+    service._summary_provider_attempts = AsyncMock(return_value=[
+        {'provider': provider, 'provider_id': 'background', 'source': 'primary'},
+    ])
+
+    memory_id = await service.maybe_summarize_session(ctx)
+
+    provider.text_chat.assert_awaited_once()
+    record = await service.store.get_memory(memory_id)
+    assert record.review_status == 'pending'
+    assert record.metadata['raw_timeline_preserved']
+    batch = await service.store.get_summary_batch(record.metadata['summary_batch_id'])
+    assert batch['state'] == 'completed'
+    assert batch['automatic_calls'] == 1
+
+
+@pytest.mark.asyncio
 async def test_background_summary_and_review_share_the_exact_private_participants(service, ctx):
     service.config.raw["memory_summary"] = {"max_retries": 2, "min_events": 1, "trigger_event_count": 1}
     ref = await add_row(service, ctx, "我今天下班后再回来吃饭。")

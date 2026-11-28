@@ -8,6 +8,7 @@ import os
 
 from contextlib import closing, contextmanager
 from copy import deepcopy
+from dataclasses import replace
 from datetime import datetime, timezone
 import re
 import sqlite3
@@ -42,6 +43,7 @@ from .memory_atom import (
     normalize_durability,
     normalize_sensitivity,
     normalize_validity_status,
+    row_value,
     validity_where_clause,
 )
 from .models import (
@@ -69,6 +71,83 @@ from .source_query import SourceQuery, SourceQueryError, source_partition
 
 
 _ACL_UNSET = object()
+_RECORD_LIGHT_CACHE_MAX_ENTRIES = 16384
+
+
+class _RecordLightCacheEntry:
+    """Cached immutable row template with per-max-chars embedding text hashes."""
+
+    __slots__ = (
+        "updated_at",
+        "raw_metadata",
+        "raw_tags",
+        "template",
+        "revision",
+        "embedding_hashes",
+    )
+
+    def __init__(
+        self,
+        updated_at: Any,
+        raw_metadata: Any,
+        raw_tags: Any,
+        template: MemoryRecord,
+        revision: str,
+    ) -> None:
+        self.updated_at = updated_at
+        self.raw_metadata = raw_metadata
+        self.raw_tags = raw_tags
+        self.template = template
+        self.revision = revision
+        self.embedding_hashes: dict[int, str] | None = None
+
+
+def _row_scalar_fields_match(row: Any, template: MemoryRecord) -> bool:
+    """Return whether all non-counter columns of ``row`` still match ``template``."""
+    subject = template.subject
+    obj = template.object
+    return (
+        row_value(row, "content", "") == template.content
+        and row_value(row, "visibility", "internal") == template.visibility
+        and row_value(row, "lifecycle", "raw_event") == template.lifecycle
+        and row_value(row, "validity_status", "active") == template.validity_status
+        and row_value(row, "valid_from", "") == template.valid_from
+        and row_value(row, "valid_to", "") == template.valid_to
+        and row_value(row, "review_status", "auto") == template.review_status
+        and row_value(row, "evidence", "") == template.evidence
+        and row_value(row, "memory_type", "observation") == template.memory_type
+        and row_value(row, "scope", "unknown") == template.scope
+        and row_value(row, "session_id", "") == template.session_id
+        and row_value(row, "platform", "") == template.platform
+        and row_value(row, "message_id", "") == template.message_id
+        and row_value(row, "group_id", "") == template.group_id
+        and row_value(row, "sayability", "indirect") == template.sayability
+        and row_value(row, "reality_level", "imported_summary") == template.reality_level
+        and row_value(row, "owner_bot_id", "") == template.owner_bot_id
+        and row_value(row, "subject_person_id", "") == template.subject_person_id
+        and row_value(row, "identity_assurance", "") == template.identity_assurance
+        and row_value(row, "durability", "normal") == template.durability
+        and row_value(row, "sensitivity", "private") == template.sensitivity
+        and row_value(row, "canonical_key", "") == template.canonical_key
+        and row_value(row, "created_at", "") == template.created_at
+        and row_value(row, "occurred_at", "") == template.occurred_at
+        and row_value(row, "source_plugin", "memory_companion") == template.source_plugin
+        and row_value(row, "import_batch_id", "") == template.import_batch_id
+        and row_value(row, "content_fingerprint", "") == template.content_fingerprint
+        and row_value(row, "supersedes_id", "") == template.supersedes_id
+        and row_value(row, "subject_kind", "user") == subject.kind
+        and row_value(row, "subject_id", "") == subject.id
+        and row_value(row, "subject_name", "") == subject.name
+        and row_value(row, "subject_role", "unknown") == subject.role
+        and row_value(row, "object_kind", "user") == obj.kind
+        and row_value(row, "object_id", "") == obj.id
+        and row_value(row, "object_name", "") == obj.name
+        and row_value(row, "object_role", "unknown") == obj.role
+        and float(row_value(row, "confidence", 0.5) or 0.0) == template.confidence
+        and float(row_value(row, "importance", 0.3) or 0.0) == template.importance
+        and float(row_value(row, "salience", 0.3) or 0.0) == template.salience
+        and int(row_value(row, "merged_count", 1) or 1) == template.merged_count
+    )
 
 
 class MemoryStoreUnavailableError(sqlite3.OperationalError):
@@ -344,6 +423,15 @@ class MemoryStore(SummaryBatchStore):
             "CREATE INDEX IF NOT EXISTS idx_memories_archive_ref "
             "ON memories(is_archive_ref, source_plugin)"
         )
+        time_no_updated_sql = _memory_time_sql(include_updated=False)
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_memories_archive_time_order_nullif "
+            f"ON memories(is_archive_ref, {time_no_updated_sql} DESC)"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_memories_archive_importance_time_nullif "
+            f"ON memories(is_archive_ref, importance DESC, {time_no_updated_sql} DESC)"
+        )
         self._archive_ref_column_available = True
 
     def _memory_timeline_ref_available_sync(self) -> bool:
@@ -440,6 +528,15 @@ class MemoryStore(SummaryBatchStore):
         # 近期时间线单独使用连接，避免与候选读取共用同一把线程锁。
         self._timeline_read_conn: sqlite3.Connection | None = None
         self._timeline_read_lock = threading.RLock()
+        # 向量扫描同样单独使用连接：它和候选包在 retrieval._rank_candidates 里
+        # 由 asyncio.gather 同时发起，共用一个连接就只能排队（实测两段锁窗口
+        # 首尾相接、零重叠，每轮白付约 1 秒）。WAL 下第三条读连接看到的仍是
+        # 一致快照，语义不变。
+        self._vector_read_conn: sqlite3.Connection | None = None
+        self._vector_read_lock = threading.RLock()
+        # 向量快照缓存的字节预算。None = 用 core.vector_search.CACHE_BYTES 默认值；
+        # service 启动时按 retrieval_advanced.vector_snapshot_cache_mb 注入。
+        self.vector_snapshot_cache_bytes: int | None = None
         # S4：is_archive_ref 生成列是否可用。None = 还没探测（只读库打不开迁移），
         # False 时谓词退回旧的 lower(content) LIKE，老库/只读快照仍可查询。
         self._archive_ref_column_available: bool | None = None
@@ -463,6 +560,10 @@ class MemoryStore(SummaryBatchStore):
         ] = {}
         self._vector_search_lock = threading.RLock()
         self._vector_search_cache: dict[tuple, Any] = {}
+        self._vector_corpus_cache: dict[tuple, Any] = {}
+        self._vector_cache_sync_sig: Any = None
+        self._vector_warmup_lock = threading.Lock()
+        self._vector_warmup_tasks: dict[tuple, tuple[asyncio.Task[Any], threading.Event]] = {}
         self._acl_feature_override_cache: dict[
             tuple[str, str], tuple[bool | None, bool | None]
         ] = {}
@@ -506,7 +607,35 @@ class MemoryStore(SummaryBatchStore):
         connection.execute("PRAGMA busy_timeout=3000")
         if not self._read_only:
             connection.execute("PRAGMA wal_autocheckpoint=500")
+            connection.execute("PRAGMA synchronous=NORMAL")
         return connection
+
+    def _open_dedicated_read_connection(self) -> sqlite3.Connection:
+        """Open one worker-thread-shared read-only connection.
+
+        Every dedicated reader (candidate bundle, timeline, vector scan) is a
+        plain ``mode=ro`` handle with the same settings; only the owning
+        attribute and its lock differ. Keeping the open code in one place makes
+        that invariant impossible to break by editing a single copy.
+        """
+        conn = sqlite3.connect(
+            f"{self.db_path.resolve().as_uri()}?mode=ro",
+            timeout=3.0,
+            check_same_thread=False,
+            uri=True,
+        )
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=3000")
+        for pragma in (
+            "PRAGMA cache_size=-65536",
+            "PRAGMA temp_store=MEMORY",
+            "PRAGMA mmap_size=268435456",
+        ):
+            try:
+                conn.execute(pragma)
+            except sqlite3.OperationalError:
+                pass
+        return conn
 
     def _ensure_read_connection(self) -> sqlite3.Connection:
         """Lazily open a dedicated read-only connection.
@@ -517,51 +646,126 @@ class MemoryStore(SummaryBatchStore):
         connection, which is already opened with mode=ro.
         """
         if self._read_only:
+            if self._closed:
+                raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
             return self._conn
+        if self._closed:
+            raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
         conn = self._read_conn
         if conn is None:
             with self._read_lock:
+                if self._closed:
+                    raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
                 conn = self._read_conn
                 if conn is None:
-                    conn = sqlite3.connect(
-                        f"{self.db_path.resolve().as_uri()}?mode=ro",
-                        timeout=3.0,
-                        check_same_thread=False,
-                        uri=True,
-                    )
-                    conn.row_factory = sqlite3.Row
-                    conn.execute("PRAGMA busy_timeout=3000")
+                    conn = self._open_dedicated_read_connection()
                     self._read_conn = conn
         return conn
 
     def _read_connection_for_bundle(self) -> tuple[sqlite3.Connection, threading.RLock]:
         if self._read_only:
+            if self._closed:
+                raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
             return self._conn, self._lock
         return self._ensure_read_connection(), self._read_lock
 
     def _ensure_timeline_read_connection(self) -> sqlite3.Connection:
         if self._read_only:
+            if self._closed:
+                raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
             return self._conn
+        if self._closed:
+            raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
         conn = self._timeline_read_conn
         if conn is None:
             with self._timeline_read_lock:
+                if self._closed:
+                    raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
                 conn = self._timeline_read_conn
                 if conn is None:
-                    conn = sqlite3.connect(
-                        f"{self.db_path.resolve().as_uri()}?mode=ro",
-                        timeout=3.0,
-                        check_same_thread=False,
-                        uri=True,
-                    )
-                    conn.row_factory = sqlite3.Row
-                    conn.execute("PRAGMA busy_timeout=3000")
+                    conn = self._open_dedicated_read_connection()
                     self._timeline_read_conn = conn
         return conn
 
     def _timeline_read_connection(self) -> tuple[sqlite3.Connection, threading.RLock]:
         if self._read_only:
+            if self._closed:
+                raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
             return self._conn, self._lock
         return self._ensure_timeline_read_connection(), self._timeline_read_lock
+
+    def _ensure_vector_read_connection(self) -> sqlite3.Connection:
+        if self._read_only:
+            if self._closed:
+                raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+            return self._conn
+        if self._closed:
+            raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+        conn = self._vector_read_conn
+        if conn is None:
+            with self._vector_read_lock:
+                if self._closed:
+                    raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+                conn = self._vector_read_conn
+                if conn is None:
+                    conn = self._open_dedicated_read_connection()
+                    self._vector_read_conn = conn
+        return conn
+
+    def _vector_read_connection(self) -> tuple[sqlite3.Connection, threading.RLock]:
+        """Reader pair for the exact embedding scan.
+
+        Must stay distinct from ``_read_connection_for_bundle``: the candidate
+        bundle and the vector scan are started together by ``asyncio.gather``
+        in ``retrieval._rank_candidates``, so sharing one connection/lock
+        serializes them (observed: lock windows [28..886ms] then
+        [904..2437ms] with zero overlap, ~1.2s wasted per turn). Read-only
+        stores keep reusing the main connection, which is already ``mode=ro``.
+        """
+        if self._read_only:
+            if self._closed:
+                raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+            return self._conn, self._lock
+        return self._ensure_vector_read_connection(), self._vector_read_lock
+
+    @contextmanager
+    def _read_conn_sync(self):
+        """Yield a non-blocking dedicated read connection off ``self._lock``.
+
+        Falls back to ``self._conn`` under ``self._lock`` when opened with
+        ``read_only=True`` or when ``self._conn`` holds an uncommitted
+        transaction accessible without blocking on another writer's ``self._lock``.
+        Falls back to ``_timeline_read_connection`` when ``_read_lock`` is busy.
+        """
+        if self._read_only:
+            with self._lock:
+                if self._closed:
+                    raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+                yield self._conn
+            return
+        if self._closed:
+            raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+        if self._lock.acquire(blocking=False):
+            try:
+                if self._closed:
+                    raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+                if self._conn.in_transaction:
+                    yield self._conn
+                    return
+            finally:
+                self._lock.release()
+        if self._read_lock.acquire(blocking=False):
+            try:
+                conn, _lock = self._read_connection_for_bundle()
+                yield conn
+            finally:
+                self._read_lock.release()
+            return
+        tl_conn, tl_lock = self._timeline_read_connection()
+        with tl_lock:
+            if self._closed:
+                raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+            yield tl_conn
 
     @staticmethod
     def _is_database_path_error(error: BaseException) -> bool:
@@ -1158,6 +1362,7 @@ class MemoryStore(SummaryBatchStore):
             return
         with self._lock:
             self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute("PRAGMA synchronous=NORMAL")
             self._conn.execute("PRAGMA foreign_keys=ON")
             self.last_schema_backup_path = self._backup_before_schema_upgrade_sync()
             self._conn.executescript(
@@ -1685,6 +1890,8 @@ class MemoryStore(SummaryBatchStore):
                 """
             )
             self._repair_internal_control_tables_sync()
+            pre_memory_indexes = self._table_index_names_sync("memories")
+            pre_timeline_indexes = self._table_index_names_sync("timeline")
             self._ensure_memory_columns_sync()
             try:
                 # 旧库第一次启动时补一次"轻重"；失败也只警告，不能挡住她开机。
@@ -1714,6 +1921,7 @@ class MemoryStore(SummaryBatchStore):
             self._ensure_knowledge_trgm_sync()
             self._remove_legacy_redaction_tracking_triggers_sync()
             self._ensure_retrieval_revision_sync()
+            self._ensure_vector_corpus_delta_sync()
             self._ensure_source_query_indexes_sync()
             from .source_watches import initialize as initialize_life_source_watches
             initialize_life_source_watches(self._conn)
@@ -1866,6 +2074,10 @@ class MemoryStore(SummaryBatchStore):
                 f"ON timeline(session_id, scope, {event_time_sql}, created_at, id)"
             )
             self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_timeline_scope_event_time "
+                f"ON timeline(scope, {event_time_sql}, created_at, id)"
+            )
+            self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_memories_created_at ON memories(created_at)"
             )
             self._conn.execute(
@@ -1886,20 +2098,49 @@ class MemoryStore(SummaryBatchStore):
                 "ON memories(julianday(updated_at))"
             )
             # ORDER BY 用的是 COALESCE(julianday(occurred_at), julianday(updated_at),
-            # julianday(created_at), 0)，表达式必须逐字一致才能命中索引。
+            # julianday(created_at), 0)，保留原索引以兼容老查询；同时补充与
+            # _memory_time_sql(include_updated=False/True) 的 NULLIF 写法逐字一致的
+            # 表达式索引，以及 session_id / current-window 分支排序索引。
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_memories_time_order "
                 "ON memories(COALESCE(julianday(occurred_at), julianday(updated_at), "
                 "julianday(created_at), 0))"
             )
-            # #47: 没有 sqlite_stat1 统计时优化器会挑 idx_memories_archive_ref
-            #      然后全表扫 + TEMP B-TREE 排序；有了统计才会走 MULTI-INDEX OR。
-            #      本机 8k 行 ANALYZE memories 约 0.1s，启动跑一次代价可接受。
-            try:
-                self._conn.execute("ANALYZE memories")
-            except sqlite3.OperationalError:
-                # 只读快照/离线工具打开老库时 sqlite_stat1 不可写，忽略即可。
-                pass
+            time_no_updated_sql = _memory_time_sql(include_updated=False)
+            time_with_updated_sql = _memory_time_sql(include_updated=True)
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_memories_session_id "
+                "ON memories(session_id)"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_memories_time_order_nullif "
+                f"ON memories({time_no_updated_sql})"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_memories_time_order_updated_nullif "
+                f"ON memories({time_with_updated_sql})"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_memories_session_order "
+                f"ON memories(session_id, importance DESC, {time_with_updated_sql} DESC)"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_memories_scope_group_order "
+                f"ON memories(scope, group_id, importance DESC, {time_with_updated_sql} DESC)"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_memories_scope_subject_order "
+                f"ON memories(scope, subject_id, importance DESC, {time_with_updated_sql} DESC)"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_memories_scope_object_order "
+                f"ON memories(scope, object_id, importance DESC, {time_with_updated_sql} DESC)"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_memories_scope_person_order "
+                "ON memories(scope, visibility, subject_person_id, identity_assurance, "
+                f"importance DESC, {time_with_updated_sql} DESC)"
+            )
             # c5: emotion 投递查询使用 LOWER(scope) 导致 scope 列索引失效，
             #     用表达式索引精确匹配 LOWER(scope) 谓词
             self._conn.execute(
@@ -1908,6 +2149,8 @@ class MemoryStore(SummaryBatchStore):
             )
             self._ensure_memory_archive_ref_column_sync()
             self._ensure_memory_timeline_ref_column_sync()
+            self._refresh_memories_stats_if_needed_sync(pre_memory_indexes)
+            self._refresh_timeline_stats_if_needed_sync(pre_timeline_indexes)
             self._redact_existing_sensitive_rows_sync()
             self._cleanup_placeholder_memory_indexes_sync()
             self._conn.execute(
@@ -1923,6 +2166,82 @@ class MemoryStore(SummaryBatchStore):
             self._acl_projection_revision = self._memory_revision_sync()
             # From here on a reconnect must find this schema, never a fresh file.
             self._schema_ready = True
+
+    def _table_index_names_sync(self, table_name: str) -> set[str]:
+        return {
+            row["name"]
+            for row in self._conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name=?",
+                (table_name,),
+            ).fetchall()
+        }
+
+    def _refresh_table_stats_if_needed_sync(
+        self,
+        table_name: str,
+        pre_indexes: set[str],
+        required_stats: set[str],
+    ) -> None:
+        """Run ANALYZE on a table only when indexes were newly added or stats are missing."""
+        if table_name not in {"memories", "timeline"}:
+            raise ValueError(f"Unsupported stats refresh table: {table_name}")
+        post_indexes = self._table_index_names_sync(table_name)
+        needs_analyze = bool(post_indexes - pre_indexes)
+        if not needs_analyze:
+            try:
+                has_rows = (
+                    self._conn.execute(f"SELECT 1 FROM {table_name} LIMIT 1").fetchone()
+                    is not None
+                )
+                if has_rows:
+                    stat_table = self._conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sqlite_stat1'"
+                    ).fetchone()
+                    if stat_table is None:
+                        needs_analyze = True
+                    else:
+                        analyzed_indexes = {
+                            row["idx"]
+                            for row in self._conn.execute(
+                                "SELECT idx FROM sqlite_stat1 WHERE tbl=?",
+                                (table_name,),
+                            ).fetchall()
+                        }
+                        needs_analyze = not required_stats.issubset(analyzed_indexes)
+            except sqlite3.OperationalError:
+                needs_analyze = True
+        if not needs_analyze:
+            return
+        try:
+            self._conn.execute(f"ANALYZE {table_name}")
+        except sqlite3.OperationalError:
+            # 只读快照/离线工具打开老库时 sqlite_stat1 不可写，忽略即可。
+            pass
+
+    def _refresh_memories_stats_if_needed_sync(self, pre_memory_indexes: set[str]) -> None:
+        """Run ANALYZE memories only when indexes were newly added or stats are missing."""
+        self._refresh_table_stats_if_needed_sync(
+            "memories",
+            pre_memory_indexes,
+            {
+                "idx_memories_session_id",
+                "idx_memories_time_order_nullif",
+                "idx_memories_time_order_updated_nullif",
+                "idx_memories_archive_time_order_nullif",
+                "idx_memories_archive_importance_time_nullif",
+            },
+        )
+
+    def _refresh_timeline_stats_if_needed_sync(self, pre_timeline_indexes: set[str]) -> None:
+        """Run ANALYZE timeline only when indexes were newly added or stats are missing."""
+        self._refresh_table_stats_if_needed_sync(
+            "timeline",
+            pre_timeline_indexes,
+            {
+                "idx_timeline_session_event_time",
+                "idx_timeline_scope_event_time",
+            },
+        )
 
     def _cleanup_placeholder_memory_indexes_sync(self) -> int:
         """Remove historical placeholder entries from recall-only indexes.
@@ -2472,6 +2791,125 @@ class MemoryStore(SummaryBatchStore):
             AFTER DELETE ON knowledge_edges
             BEGIN
                 UPDATE retrieval_revision SET revision = revision + 1 WHERE singleton = 1;
+            END;
+            """
+        )
+
+    def _ensure_vector_corpus_delta_sync(self) -> None:
+        """Create trigger-backed delta log for incremental VectorCorpus synchronization.
+
+        Only ``memories`` semantic columns (matching ``retrieval_revision``) and
+        ``memory_embeddings`` record into ``vector_corpus_changes`` and bump
+        ``vector_corpus_revision``. Knowledge-graph and counter-only updates leave
+        the corpus revision untouched, while ACL tables bump ``acl_revision`` so
+        per-window selection caches invalidate without rescanning vectors.
+        """
+        self._conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS vector_corpus_revision (
+                singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+                revision INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT OR IGNORE INTO vector_corpus_revision(singleton, revision) VALUES(1, 0);
+
+            CREATE TABLE IF NOT EXISTS vector_corpus_changes (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                memory_id TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS acl_revision (
+                singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+                revision INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT OR IGNORE INTO acl_revision(singleton, revision) VALUES(1, 0);
+
+            CREATE TRIGGER IF NOT EXISTS trg_memories_vector_corpus_insert
+            AFTER INSERT ON memories
+            BEGIN
+                INSERT INTO vector_corpus_changes(memory_id) VALUES(NEW.id);
+                UPDATE vector_corpus_revision SET revision = revision + 1 WHERE singleton = 1;
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS trg_memories_vector_corpus_delete
+            AFTER DELETE ON memories
+            BEGIN
+                INSERT INTO vector_corpus_changes(memory_id) VALUES(OLD.id);
+                UPDATE vector_corpus_revision SET revision = revision + 1 WHERE singleton = 1;
+            END;
+
+            DROP TRIGGER IF EXISTS trg_memories_vector_corpus_update;
+            CREATE TRIGGER IF NOT EXISTS trg_memories_vector_corpus_update
+            AFTER UPDATE OF
+                memory_type, subject_kind, subject_id, subject_name, subject_role,
+                object_kind, object_id, object_name, object_role, scope, session_id,
+                subject_person_id, identity_assurance,
+                platform, message_id, group_id, visibility, sayability, reality_level,
+                lifecycle, content, evidence, confidence, importance, review_status,
+                tags, metadata, created_at, updated_at, occurred_at, source_plugin,
+                import_batch_id, content_fingerprint, merged_count, supersedes_id,
+                owner_bot_id, validity_status, valid_from, valid_to, salience,
+                durability, sensitivity, canonical_key
+            ON memories
+            BEGIN
+                INSERT INTO vector_corpus_changes(memory_id)
+                SELECT OLD.id WHERE OLD.id != NEW.id;
+                INSERT INTO vector_corpus_changes(memory_id) VALUES(NEW.id);
+                UPDATE vector_corpus_revision SET revision = revision + 1 WHERE singleton = 1;
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS trg_embeddings_vector_corpus_insert
+            AFTER INSERT ON memory_embeddings
+            BEGIN
+                INSERT INTO vector_corpus_changes(memory_id) VALUES(NEW.memory_id);
+                UPDATE vector_corpus_revision SET revision = revision + 1 WHERE singleton = 1;
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS trg_embeddings_vector_corpus_update
+            AFTER UPDATE ON memory_embeddings
+            BEGIN
+                INSERT INTO vector_corpus_changes(memory_id)
+                SELECT OLD.memory_id WHERE OLD.memory_id != NEW.memory_id;
+                INSERT INTO vector_corpus_changes(memory_id) VALUES(NEW.memory_id);
+                UPDATE vector_corpus_revision SET revision = revision + 1 WHERE singleton = 1;
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS trg_embeddings_vector_corpus_delete
+            AFTER DELETE ON memory_embeddings
+            BEGIN
+                INSERT INTO vector_corpus_changes(memory_id) VALUES(OLD.memory_id);
+                UPDATE vector_corpus_revision SET revision = revision + 1 WHERE singleton = 1;
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS trg_acl_rules_acl_revision_insert
+            AFTER INSERT ON memory_acl_rules
+            BEGIN
+                UPDATE acl_revision SET revision = revision + 1 WHERE singleton = 1;
+            END;
+            CREATE TRIGGER IF NOT EXISTS trg_acl_rules_acl_revision_update
+            AFTER UPDATE ON memory_acl_rules
+            BEGIN
+                UPDATE acl_revision SET revision = revision + 1 WHERE singleton = 1;
+            END;
+            CREATE TRIGGER IF NOT EXISTS trg_acl_rules_acl_revision_delete
+            AFTER DELETE ON memory_acl_rules
+            BEGIN
+                UPDATE acl_revision SET revision = revision + 1 WHERE singleton = 1;
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS trg_acl_policies_acl_revision_insert
+            AFTER INSERT ON memory_acl_policies
+            BEGIN
+                UPDATE acl_revision SET revision = revision + 1 WHERE singleton = 1;
+            END;
+            CREATE TRIGGER IF NOT EXISTS trg_acl_policies_acl_revision_update
+            AFTER UPDATE ON memory_acl_policies
+            BEGIN
+                UPDATE acl_revision SET revision = revision + 1 WHERE singleton = 1;
+            END;
+            CREATE TRIGGER IF NOT EXISTS trg_acl_policies_acl_revision_delete
+            AFTER DELETE ON memory_acl_policies
+            BEGIN
+                UPDATE acl_revision SET revision = revision + 1 WHERE singleton = 1;
             END;
             """
         )
@@ -4017,6 +4455,7 @@ class MemoryStore(SummaryBatchStore):
             "main_conn_closed": bool(self._closed),
             "read_conn_closed": self._read_conn is None,
             "timeline_read_conn_closed": self._timeline_read_conn is None,
+            "vector_read_conn_closed": self._vector_read_conn is None,
             "tracked_ops": tracked_ops,
             "operation_owner_stack": owner_stack,
         }
@@ -4035,11 +4474,46 @@ class MemoryStore(SummaryBatchStore):
                 pass
             self._conn = self._open_connection()
 
+    def _cancel_vector_warmup_tasks(self) -> list[asyncio.Task[Any]]:
+        """Signal and cancel all active background vector snapshot warmup tasks."""
+        with self._vector_warmup_lock:
+            entries = list(self._vector_warmup_tasks.values())
+            self._vector_warmup_tasks.clear()
+        try:
+            current_task = asyncio.current_task()
+        except RuntimeError:
+            current_task = None
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        cancelled_tasks: list[asyncio.Task[Any]] = []
+        for task, cancel_event in entries:
+            cancel_event.set()
+            if task is current_task or task.done():
+                continue
+            cancelled_tasks.append(task)
+            task_loop = task.get_loop()
+            if running_loop is task_loop:
+                task.cancel()
+            elif task_loop.is_running():
+                try:
+                    task_loop.call_soon_threadsafe(task.cancel)
+                except RuntimeError:
+                    pass
+            elif not task_loop.is_closed():
+                task.cancel()
+        return cancelled_tasks
+
     def close(self) -> None:
         with self._operation_condition:
             if self._closed:
                 return
             self._closing = True
+        self._cancel_vector_warmup_tasks()
+        with self._operation_condition:
+            if self._closed:
+                return
             if self._active_tracked_operations:
                 self._operation_waiters += 1
                 try:
@@ -4054,6 +4528,13 @@ class MemoryStore(SummaryBatchStore):
             self._conn.close()
             self._closed = True
             self._vector_search_cache.clear()
+            self._vector_corpus_cache.clear()
+            self._vector_cache_sync_sig = None
+        light_lock = getattr(self, "_record_light_cache_lock", None)
+        light_cache = self.__dict__.get("_record_light_cache")
+        if light_lock is not None and light_cache is not None:
+            with light_lock:
+                light_cache.clear()
         with self._read_lock:
             if self._read_conn is not None:
                 try:
@@ -4068,6 +4549,24 @@ class MemoryStore(SummaryBatchStore):
                 except sqlite3.Error:
                     pass
                 self._timeline_read_conn = None
+        with self._vector_read_lock:
+            if self._vector_read_conn is not None:
+                try:
+                    self._vector_read_conn.close()
+                except sqlite3.Error:
+                    pass
+                self._vector_read_conn = None
+
+    async def aclose(self) -> None:
+        """Cancel active vector warmup tasks, drain tracked operations, and close handles."""
+        with self._operation_condition:
+            if self._closed:
+                return
+            self._closing = True
+        tasks = self._cancel_vector_warmup_tasks()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.to_thread(self.close)
 
     def backup(self, suffix: str = "") -> Path:
         stamp = utc_now().replace(":", "").replace("-", "").replace("+", "_")
@@ -7538,8 +8037,8 @@ class MemoryStore(SummaryBatchStore):
         entity_id = clean_text(getattr(entity, "id", ""), 120) or "unknown"
         kind = clean_text(getattr(entity, "kind", "user"), 40) or "user"
         platform = clean_text(platform, 40)
-        with self._lock:
-            row = self._conn.execute(
+        with self._read_conn_sync() as conn:
+            row = conn.execute(
                 "SELECT profile FROM identities "
                 "WHERE platform=? AND entity_kind=? AND entity_id=? "
                 "ORDER BY updated_at DESC LIMIT 1",
@@ -7767,14 +8266,15 @@ class MemoryStore(SummaryBatchStore):
         platform = clean_text(platform, 40)
         bot_id = clean_text(bot_id, 120)
         placeholders = ",".join("?" for _ in ids)
-        rows = self._conn.execute(
-            f"""
-            SELECT user_id, bot_id, platform, weight
-            FROM person_weights
-            WHERE user_id IN ({placeholders})
-            """,
-            ids,
-        ).fetchall()
+        with self._read_conn_sync() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT user_id, bot_id, platform, weight
+                FROM person_weights
+                WHERE user_id IN ({placeholders})
+                """,
+                ids,
+            ).fetchall()
         result: dict[str, float] = {}
         for row in rows:
             if platform and clean_text(row["platform"], 40) not in {"", platform}:
@@ -9234,8 +9734,8 @@ class MemoryStore(SummaryBatchStore):
             match_clauses.append(f"({like_sql})")
             match_params.extend(self._like_pattern(term) for term in like_terms)
         match_where = " OR ".join(match_clauses) or "1=0"
-        with self._lock:
-            matched = self._conn.execute(
+        with self._read_conn_sync() as conn:
+            matched = conn.execute(
                 f"""
                 SELECT n.id, n.label
                 FROM knowledge_nodes n
@@ -9250,7 +9750,7 @@ class MemoryStore(SummaryBatchStore):
             if not matched_ids:
                 return labels[:limit]
             placeholders = ",".join("?" for _ in matched_ids)
-            related = self._conn.execute(
+            related = conn.execute(
                 f"""
                 SELECT DISTINCT n.label
                 FROM knowledge_edges e
@@ -10803,8 +11303,9 @@ class MemoryStore(SummaryBatchStore):
             return []
         event_time_sql = _timeline_time_sql()
         bot_clause, bot_params = self._bot_scope_clause("bot_id", owner_bot)
-        with self._lock:
-            rows = self._conn.execute(
+        conn, lock = self._timeline_read_connection()
+        with lock:
+            rows = conn.execute(
                 f"""
                 SELECT * FROM timeline
                 WHERE scope=?
@@ -10867,8 +11368,8 @@ class MemoryStore(SummaryBatchStore):
         if bot_clause:
             where += bot_clause
             params.extend(bot_params)
-        with self._lock:
-            rows = self._conn.execute(
+        with self._read_conn_sync() as conn:
+            rows = conn.execute(
                 f"""
                 SELECT *
                 FROM timeline
@@ -11091,12 +11592,12 @@ class MemoryStore(SummaryBatchStore):
         if not ids:
             return {}
         rows: list[Any] = []
-        with self._lock:
+        with self._read_conn_sync() as conn:
             for index in range(0, len(ids), 500):
                 chunk = ids[index:index + 500]
                 placeholders = ",".join("?" for _ in chunk)
                 rows.extend(
-                    self._conn.execute(
+                    conn.execute(
                         f"SELECT * FROM timeline WHERE id IN ({placeholders})",
                         chunk,
                     ).fetchall()
@@ -11146,10 +11647,10 @@ class MemoryStore(SummaryBatchStore):
             where += bot_clause
             params.extend(bot_params)
         event_time_sql = _timeline_time_sql()
-        with self._lock:
+        with self._read_conn_sync() as conn:
             cursor = None
             if clean_text(after_timeline_id, 160):
-                cursor = self._conn.execute(
+                cursor = conn.execute(
                     "SELECT occurred_at, created_at, id FROM timeline WHERE id=? AND session_id=?"
                     + bot_clause,
                     (clean_text(after_timeline_id, 160), clean_text(session_id, 200), owner_bot)
@@ -11169,11 +11670,11 @@ class MemoryStore(SummaryBatchStore):
                         clean_text(cursor["id"], 160),
                     ]
                 )
-            total = self._conn.execute(
+            total = conn.execute(
                 f"SELECT COUNT(*) FROM timeline WHERE {where}",
                 params,
             ).fetchone()[0]
-            first = self._conn.execute(
+            first = conn.execute(
                 f"""
                 SELECT occurred_at
                 FROM timeline
@@ -11183,7 +11684,7 @@ class MemoryStore(SummaryBatchStore):
                 """,
                 params,
             ).fetchone()
-            rows = self._conn.execute(
+            rows = conn.execute(
                 f"""
                 SELECT *
                 FROM timeline
@@ -11221,8 +11722,8 @@ class MemoryStore(SummaryBatchStore):
         return await asyncio.to_thread(self._get_summary_failure_sync, session_id)
 
     def _get_summary_failure_sync(self, session_id: str) -> dict[str, Any] | None:
-        with self._lock:
-            row = self._conn.execute(
+        with self._read_conn_sync() as conn:
+            row = conn.execute(
                 "SELECT * FROM summary_failures WHERE session_id=?",
                 (clean_text(session_id, 200),),
             ).fetchone()
@@ -11557,8 +12058,8 @@ class MemoryStore(SummaryBatchStore):
         if session_id:
             where += " AND session_id=?"
             params.append(session_id)
-        with self._lock:
-            rows = self._conn.execute(
+        with self._read_conn_sync() as conn:
+            rows = conn.execute(
                 f"""
                 SELECT * FROM injection_logs
                 WHERE {where}
@@ -11739,6 +12240,31 @@ class MemoryStore(SummaryBatchStore):
                 ).fetchone()
                 self._upsert_memory_fts_row(row)
         return {"ok": True, "id": record.id, "revision": next_revision}
+
+    async def delete_automatic_core_memory(self, memory_id: str, *, expected_revision: int) -> dict[str, Any]:
+        """Remove an empty automatic projection only if it has not been edited."""
+        return await self._run_recoverable_database_operation(
+            self._delete_automatic_core_memory_sync, memory_id, expected_revision,
+        )
+
+    def _delete_automatic_core_memory_sync(self, memory_id: str, expected_revision: int) -> dict[str, Any]:
+        with self._lock:
+            with self._transaction_sync():
+                row = self._conn.execute(
+                    "SELECT memory_type, source_plugin, metadata FROM memories WHERE id=?", (memory_id,)
+                ).fetchone()
+                if row is None:
+                    return {"ok": False, "code": "not_found"}
+                metadata = json_loads(row["metadata"], {})
+                revision = int(metadata.get("core_revision") or 0) if isinstance(metadata, dict) else 0
+                if (
+                    row["memory_type"] != "core_memory"
+                    or row["source_plugin"] != "memory_companion_core_auto"
+                    or revision != expected_revision
+                ):
+                    return {"ok": False, "code": "revision_conflict"}
+                self._delete_memory_cascade_sync([memory_id])
+                return {"ok": True}
 
     async def list_schedule_context_memories(
         self,
@@ -11947,46 +12473,77 @@ class MemoryStore(SummaryBatchStore):
             subject_person_id,
             identity_assurance,
         )
-        clauses: list[str] = []
-        params: list[Any] = []
+        branches: list[tuple[str, list[Any]]] = []
         if session_id:
-            clauses.append("session_id=?")
-            params.append(session_id)
+            branches.append(("session_id=?", [session_id]))
         if scope == "group" and group_id:
-            clauses.append("(scope='group' AND group_id=?)")
-            params.append(group_id)
+            branches.append(("scope='group' AND group_id=?", [group_id]))
         elif scope == "private" and user_id:
-            private_subject_clause = "subject_id=? OR object_id=?"
-            params.extend([user_id, user_id])
+            branches.append(("scope='private' AND subject_id=?", [user_id]))
+            branches.append(("scope='private' AND object_id=?", [user_id]))
             if subject_person_id:
-                private_subject_clause += (
-                    " OR (visibility='private_pair' AND subject_person_id=? "
-                    "AND identity_assurance='explicit_linked')"
+                branches.append(
+                    (
+                        "scope='private' AND visibility='private_pair' "
+                        "AND subject_person_id=? AND identity_assurance='explicit_linked'",
+                        [subject_person_id],
+                    )
                 )
-                params.append(subject_person_id)
-            clauses.append(f"(scope='private' AND ({private_subject_clause}))")
-        if not clauses:
+        if not branches:
             return []
-        where = f"lifecycle != 'archived' AND {self._recallable_memory_sql()} AND (" + " OR ".join(clauses) + ")"
+        bounded_limit = max(1, int(limit or 1))
+        base_where = f"lifecycle != 'archived' AND {self._recallable_memory_sql()}"
         if not include_pending:
-            where += " AND review_status != 'pending'"
-        order_by = "importance DESC, " + _memory_time_sql(include_updated=True) + " DESC"
+            base_where += " AND review_status != 'pending'"
+        time_sql = _memory_time_sql(include_updated=True)
+        order_by = f"importance DESC, {time_sql} DESC"
+        order_params: list[Any] = []
         if subject_person_id:
             order_by = (
                 "CASE WHEN subject_person_id=? AND identity_assurance='explicit_linked' "
                 "THEN 0 ELSE 1 END, " + order_by
             )
-            params.append(subject_person_id)
-        return conn.execute(
-            f"""
-            SELECT *
-            FROM memories
-            WHERE {where}
-            ORDER BY {order_by}
-            LIMIT ?
-            """,
-            params + [max(1, int(limit or 1))],
-        ).fetchall()
+            order_params.append(subject_person_id)
+
+        by_id: dict[str, Any] = {}
+        non_empty_branches: list[list[Any]] = []
+        for branch_where, branch_params in branches:
+            rows = conn.execute(
+                f"""
+                SELECT *, ({time_sql}) AS _cw_sort_time
+                FROM memories
+                WHERE {base_where} AND {branch_where}
+                ORDER BY {order_by}
+                LIMIT ?
+                """,
+                [*branch_params, *order_params, bounded_limit],
+            ).fetchall()
+            if not rows:
+                continue
+            non_empty_branches.append(rows)
+            for row in rows:
+                row_id = str(row["id"])
+                if row_id not in by_id:
+                    by_id[row_id] = row
+        if not by_id:
+            return []
+        if len(non_empty_branches) == 1:
+            return non_empty_branches[0][:bounded_limit]
+        merged = list(by_id.values())
+        merged.sort(
+            key=lambda row: (
+                0
+                if (
+                    subject_person_id
+                    and row["subject_person_id"] == subject_person_id
+                    and row["identity_assurance"] == "explicit_linked"
+                )
+                else 1,
+                -float(row["importance"] if row["importance"] is not None else 0.0),
+                -float(row["_cw_sort_time"] if row["_cw_sort_time"] is not None else 0.0),
+            )
+        )
+        return merged[:bounded_limit]
 
     async def list_time_window_candidate_memories(
         self,
@@ -12085,6 +12642,158 @@ class MemoryStore(SummaryBatchStore):
             include_pending,
         )
 
+    def _cached_from_row_light(
+        self,
+        row: Any,
+        *,
+        revision: str = "",
+        copy: bool = True,
+    ) -> MemoryRecord:
+        """Parse a stored row via ``MemoryRecord.from_row_light`` with incremental memoization.
+
+        Candidate-bundle and vector-scan reads repeatedly deserialize thousands of
+        unchanged rows whose large ``metadata`` JSON dominates ``parse_ms``.
+        Entries are retained across ``retrieval_revision`` increments and verified
+        per row against ``(updated_at, raw_metadata, raw_tags)`` (plus scalar
+        non-counter columns when the revision changed or is empty).  Read-only
+        hot paths may pass ``copy=False`` when they never mutate ``metadata`` or
+        ``tags``; callers using the default ``copy=True`` receive shallow copies
+        so mutations never pollute the cache.
+        """
+        row_id = str(row_value(row, "id", "") or "")
+        if not row_id:
+            return MemoryRecord.from_row_light(row)
+
+        updated_at = row_value(row, "updated_at", "")
+        raw_metadata = row_value(row, "metadata", "{}")
+        raw_tags = row_value(row, "tags", "[]")
+        rev = str(revision or "")
+
+        lock = getattr(self, "_record_light_cache_lock", None)
+        if lock is None:
+            lock = self.__dict__.setdefault("_record_light_cache_lock", threading.Lock())
+
+        with lock:
+            cache = self.__dict__.get("_record_light_cache")
+            if cache is None:
+                cache = {}
+                self._record_light_cache = cache
+            entry = cache.get(row_id)
+            if (
+                entry is not None
+                and entry.updated_at == updated_at
+                and entry.raw_metadata == raw_metadata
+                and entry.raw_tags == raw_tags
+            ):
+                template_record = entry.template
+                if (rev and entry.revision == rev) or _row_scalar_fields_match(row, template_record):
+                    if rev and entry.revision != rev:
+                        entry.revision = rev
+                    reinforcement = float(row_value(row, "reinforcement_score", 0.0) or 0.0)
+                    injection_count = int(row_value(row, "injection_count", 0) or 0)
+                    last_injected_at = row_value(row, "last_injected_at", "")
+                    last_accessed_at = row_value(row, "last_accessed_at", "")
+                    access_count = int(row_value(row, "access_count", 0) or 0)
+                    if not copy:
+                        if (
+                            reinforcement == template_record.reinforcement_score
+                            and injection_count == template_record.injection_count
+                            and last_injected_at == template_record.last_injected_at
+                            and last_accessed_at == template_record.last_accessed_at
+                            and access_count == template_record.access_count
+                        ):
+                            return template_record
+                        return replace(
+                            template_record,
+                            reinforcement_score=reinforcement,
+                            injection_count=injection_count,
+                            last_injected_at=last_injected_at,
+                            last_accessed_at=last_accessed_at,
+                            access_count=access_count,
+                        )
+                    return replace(
+                        template_record,
+                        reinforcement_score=reinforcement,
+                        injection_count=injection_count,
+                        last_injected_at=last_injected_at,
+                        last_accessed_at=last_accessed_at,
+                        access_count=access_count,
+                        metadata=dict(template_record.metadata),
+                        tags=list(template_record.tags),
+                    )
+
+        rec = MemoryRecord.from_row_light(row)
+        template = replace(rec, metadata=dict(rec.metadata), tags=list(rec.tags)) if copy else rec
+        with lock:
+            cache = self.__dict__.get("_record_light_cache")
+            if cache is not None:
+                if row_id not in cache and len(cache) >= _RECORD_LIGHT_CACHE_MAX_ENTRIES:
+                    cache.pop(next(iter(cache)))
+                cache[row_id] = _RecordLightCacheEntry(
+                    updated_at,
+                    raw_metadata,
+                    raw_tags,
+                    template,
+                    rev,
+                )
+        return rec
+
+    def _cached_embedding_text_hash(
+        self,
+        memory: MemoryRecord,
+        *,
+        max_chars: int = 1200,
+        revision: str = "",
+    ) -> str:
+        """Return ``memory_embedding_text_hash`` memoized on the immutable row cache entry."""
+        try:
+            limit = max(200, int(max_chars or 1200))
+        except (TypeError, ValueError):
+            limit = 1200
+
+        row_id = memory.id
+        if not row_id:
+            return memory_embedding_text_hash(memory, max_chars=limit)
+
+        lock = getattr(self, "_record_light_cache_lock", None)
+        cache = self.__dict__.get("_record_light_cache")
+        rev = str(revision or "")
+
+        def _entry_matches(entry: _RecordLightCacheEntry) -> bool:
+            template = entry.template
+            if template is memory:
+                return True
+            return bool(
+                rev
+                and entry.revision == rev
+                and template.updated_at == memory.updated_at
+                and template.content == memory.content
+                and template.evidence == memory.evidence
+                and template.memory_type == memory.memory_type
+                and template.scope == memory.scope
+                and template.visibility == memory.visibility
+                and (template.tags is memory.tags or template.tags == memory.tags)
+                and (template.metadata is memory.metadata or template.metadata == memory.metadata)
+            )
+
+        if lock is not None and cache is not None:
+            with lock:
+                entry = cache.get(row_id)
+                if entry is not None and _entry_matches(entry) and entry.embedding_hashes is not None:
+                    cached_hash = entry.embedding_hashes.get(limit)
+                    if cached_hash is not None:
+                        return cached_hash
+
+        digest = memory_embedding_text_hash(memory, max_chars=limit)
+        if lock is not None and cache is not None:
+            with lock:
+                entry = cache.get(row_id)
+                if entry is not None and _entry_matches(entry):
+                    if entry.embedding_hashes is None:
+                        entry.embedding_hashes = {}
+                    entry.embedding_hashes[limit] = digest
+        return digest
+
     def _list_retrieval_candidate_bundle_sync(
         self,
         materialize_limit: int,
@@ -12101,6 +12810,13 @@ class MemoryStore(SummaryBatchStore):
         conn, lock = self._read_connection_for_bundle()
         with lock:
             lock_acquired_at = time.perf_counter()
+            try:
+                rev_row = conn.execute(
+                    "SELECT revision FROM retrieval_revision WHERE singleton=1"
+                ).fetchone()
+                bundle_revision = str(int(rev_row["revision"] or 0)) if rev_row else ""
+            except sqlite3.OperationalError:
+                bundle_revision = ""
             ranked_rows = self._materialized_candidate_rows(conn, materialize_limit, include_pending)
             current_window_rows = self._current_window_candidate_rows(
                 conn,
@@ -12126,12 +12842,22 @@ class MemoryStore(SummaryBatchStore):
                 time_rows = self._time_window_candidate_rows(conn, start_at, end_at, tw_limit, include_pending)
             queries_done_at = time.perf_counter()
         parsed = {
-            "ranked_candidates": [MemoryRecord.from_row_light(row) for row in ranked_rows],
-            "current_window_candidates": [MemoryRecord.from_row_light(row) for row in current_window_rows],
-            "fts_candidates": [MemoryRecord.from_row_light(row) for row in fts_rows],
-            "keyword_candidates": [MemoryRecord.from_row_light(row) for row in keyword_rows],
+            "ranked_candidates": [
+                self._cached_from_row_light(row, revision=bundle_revision) for row in ranked_rows
+            ],
+            "current_window_candidates": [
+                self._cached_from_row_light(row, revision=bundle_revision) for row in current_window_rows
+            ],
+            "fts_candidates": [
+                self._cached_from_row_light(row, revision=bundle_revision) for row in fts_rows
+            ],
+            "keyword_candidates": [
+                self._cached_from_row_light(row, revision=bundle_revision) for row in keyword_rows
+            ],
             "keyword_fallback_used": keyword_fallback_used,
-            "time_window_candidates": [MemoryRecord.from_row_light(row) for row in time_rows],
+            "time_window_candidates": [
+                self._cached_from_row_light(row, revision=bundle_revision) for row in time_rows
+            ],
         }
         parsed["_timing"] = {
             "lock_wait_ms": int((lock_acquired_at - bundle_started) * 1000),
@@ -12183,14 +12909,22 @@ class MemoryStore(SummaryBatchStore):
         try:
             return conn.execute(
                 f"""
+                WITH matched AS (
+                    SELECT m.rowid AS _rid,
+                           bm25(memory_fts) AS _rank,
+                           m.importance AS _imp,
+                           {_memory_time_sql('m')} AS _ts
+                    FROM memory_fts
+                    JOIN memories m ON m.id = memory_fts.memory_id
+                    WHERE memory_fts MATCH ?
+                      AND {where}
+                    ORDER BY _rank, _imp DESC, _ts DESC
+                    LIMIT ?
+                )
                 SELECT m.*
-                FROM memory_fts
-                JOIN memories m ON m.id = memory_fts.memory_id
-                WHERE memory_fts MATCH ?
-                  AND {where}
-                ORDER BY bm25(memory_fts), m.importance DESC,
-                         {_memory_time_sql('m')} DESC
-                LIMIT ?
+                FROM matched
+                JOIN memories m ON m.rowid = matched._rid
+                ORDER BY matched._rank, matched._imp DESC, matched._ts DESC
                 """,
                 params + [max(1, int(limit or 1))],
             ).fetchall()
@@ -12267,38 +13001,47 @@ class MemoryStore(SummaryBatchStore):
         if not include_pending:
             where += " AND review_status != 'pending'"
 
+        # Short columns first, large 2.3KB ``metadata`` JSON last so matching rows
+        # short-circuit before scanning ``metadata``; two-phase CTE avoids
+        # sorting full 49-column rows inside SQLite's temp B-tree.
         columns = [
             "content",
-            "evidence",
-            "tags",
-            "metadata",
-            "subject_id",
             "subject_name",
-            "object_id",
             "object_name",
+            "tags",
+            "evidence",
+            "subject_id",
+            "object_id",
             "session_id",
             "group_id",
+            "metadata",
         ]
-        term_clauses: list[str] = []
-        for term in cleaned_terms:
-            like = self._like_pattern(term)
-            term_clauses.append(
-                "(" + " OR ".join(f"{column} LIKE ? ESCAPE '\\'" for column in columns) + ")"
+        likes = [self._like_pattern(term) for term in cleaned_terms]
+        col_clauses: list[str] = []
+        for column in columns:
+            col_clauses.append(
+                "(" + " OR ".join(f"{column} LIKE ? ESCAPE '\\'" for _ in likes) + ")"
             )
-            params.extend([like] * len(columns))
-        where += " AND (" + " OR ".join(term_clauses) + ")"
+            params.extend(likes)
+        where += " AND (" + " OR ".join(col_clauses) + ")"
 
         return conn.execute(
             f"""
-            SELECT *
-            FROM memories
-            WHERE {where}
-            ORDER BY
-                CASE WHEN session_id != '' THEN 0 ELSE 1 END,
-                importance DESC,
-                occurred_at DESC,
-                created_at DESC
-            LIMIT ?
+            WITH matched AS (
+                SELECT rowid AS _rid,
+                       CASE WHEN session_id != '' THEN 0 ELSE 1 END AS _s,
+                       importance AS _imp,
+                       occurred_at AS _occ,
+                       created_at AS _cre
+                FROM memories
+                WHERE {where}
+                ORDER BY _s, _imp DESC, _occ DESC, _cre DESC
+                LIMIT ?
+            )
+            SELECT m.*
+            FROM matched
+            JOIN memories m ON m.rowid = matched._rid
+            ORDER BY matched._s, matched._imp DESC, matched._occ DESC, matched._cre DESC
             """,
             params + [max(1, int(limit or 1))],
         ).fetchall()
@@ -13204,8 +13947,8 @@ class MemoryStore(SummaryBatchStore):
         if effect:
             where += " AND effect=?"
             params.append(self._normalize_acl_effect(effect))
-        with self._lock:
-            rows = self._conn.execute(
+        with self._read_conn_sync() as conn:
+            rows = conn.execute(
                 f"""
                 SELECT * FROM memory_acl_rules
                 WHERE {where}
@@ -13330,8 +14073,8 @@ class MemoryStore(SummaryBatchStore):
         return await asyncio.to_thread(self._list_acl_policies_sync)
 
     def _list_acl_policies_sync(self) -> list[dict[str, Any]]:
-        with self._lock:
-            rows = self._conn.execute("SELECT * FROM memory_acl_policies").fetchall()
+        with self._read_conn_sync() as conn:
+            rows = conn.execute("SELECT * FROM memory_acl_policies").fetchall()
         return [self._acl_policy_from_row(row) for row in rows]
 
     async def upsert_acl_policy(
@@ -13507,8 +14250,8 @@ class MemoryStore(SummaryBatchStore):
         if not ids:
             return {}
         placeholders = ",".join("?" for _ in ids)
-        with self._lock:
-            rows = self._conn.execute(
+        with self._read_conn_sync() as conn:
+            rows = conn.execute(
                 f"SELECT * FROM memories WHERE id IN ({placeholders})",
                 ids,
             ).fetchall()
@@ -15117,8 +15860,8 @@ class MemoryStore(SummaryBatchStore):
         """Sessions whose raw timeline never became memory, oldest backlog first."""
 
         def read():
-            with self._lock:
-                rows = self._conn.execute(
+            with self._read_conn_sync() as conn:
+                rows = conn.execute(
                     """
                     SELECT session_id,
                            COALESCE(MAX(scope), '') AS scope,
@@ -15206,6 +15949,18 @@ class MemoryStore(SummaryBatchStore):
                         result = {}
                         self._delete_many_by_ids("injection_logs", "id", ids, result)
                         deleted["injection_logs"] = result.get("injection_logs", 0)
+                try:
+                    self._conn.execute(
+                        """
+                        DELETE FROM vector_corpus_changes
+                        WHERE seq <= (
+                            SELECT COALESCE(MAX(seq), 0) - 8192
+                            FROM vector_corpus_changes
+                        )
+                        """
+                    )
+                except sqlite3.OperationalError:
+                    pass
         return deleted
 
     async def archive_stale_pending_memories(self, cutoff_at: str, limit: int = 500) -> int:
@@ -15445,6 +16200,201 @@ class MemoryStore(SummaryBatchStore):
         except asyncio.CancelledError:
             cancelled.set()
             raise
+
+    def _spawn_vector_warmup_task(
+        self,
+        warmup_key: tuple,
+        coro_factory: Callable[[threading.Event], Any],
+    ) -> bool:
+        """Register and start one single-flight vector warmup task if not closing."""
+        if self._closing or self._closed:
+            return False
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+        cancel_event = threading.Event()
+
+        def _cleanup(done_task: asyncio.Task[Any]) -> None:
+            with self._vector_warmup_lock:
+                current = self._vector_warmup_tasks.get(warmup_key)
+                if current is not None and current[0] is done_task:
+                    self._vector_warmup_tasks.pop(warmup_key, None)
+
+        with self._vector_warmup_lock:
+            if self._closing or self._closed:
+                return False
+            existing = self._vector_warmup_tasks.get(warmup_key)
+            if existing is not None and not existing[0].done():
+                return False
+            task = loop.create_task(coro_factory(cancel_event))
+            self._vector_warmup_tasks[warmup_key] = (task, cancel_event)
+            task.add_done_callback(_cleanup)
+        return True
+
+    def schedule_vector_snapshot_warmup(
+        self,
+        *,
+        warmup_key: tuple,
+        provider_id: str,
+        query: list[float],
+        expected_revision: str,
+        authorization_key: tuple,
+        eligible: Callable[[MemoryRecord], bool],
+        include_pending: bool,
+        top_k: int,
+        threshold: float,
+        batch_size: int,
+        max_text_chars: int,
+        selection_time: float,
+    ) -> bool:
+        """Schedule a detached single-flight vector snapshot build after a cold-miss cancel."""
+        if self._closing or self._closed or not query:
+            return False
+
+        cache_key = (
+            provider_id,
+            len(query),
+            bool(include_pending),
+            max_text_chars,
+            authorization_key,
+        )
+        if self._vector_search_lock.acquire(blocking=False):
+            try:
+                cached = self._vector_search_cache.get(cache_key)
+                if (
+                    cached is not None
+                    and cached.revision == expected_revision
+                    and cached.valid_until > selection_time
+                ):
+                    return False
+            finally:
+                self._vector_search_lock.release()
+
+        query_copy = list(query)
+        safe_top_k = max(1, int(top_k or 1))
+
+        async def _run_warmup(cancel_event: threading.Event) -> None:
+            from .vector_search import search_embeddings_sync
+
+            try:
+                await self._run_recoverable_database_operation(
+                    lambda: search_embeddings_sync(
+                        self,
+                        provider_id=provider_id,
+                        query=query_copy,
+                        expected_revision=expected_revision,
+                        authorization_key=authorization_key,
+                        eligible=eligible,
+                        include_pending=include_pending,
+                        top_k=safe_top_k,
+                        threshold=threshold,
+                        batch_size=batch_size,
+                        max_text_chars=max_text_chars,
+                        selection_time=selection_time,
+                        cancelled=cancel_event,
+                    )
+                )
+            except asyncio.CancelledError:
+                cancel_event.set()
+                raise
+            except Exception as exc:
+                logger.debug(
+                    "[MemoryStore] vector snapshot warmup failed: %s",
+                    exc,
+                )
+
+        return self._spawn_vector_warmup_task(warmup_key, _run_warmup)
+
+    async def prewarm_vector_corpus(
+        self,
+        *,
+        provider_id: str = "",
+        dimension: int = 0,
+        include_pending: bool = False,
+        batch_size: int = 1200,
+        max_text_chars: int = 1200,
+        cancelled: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        """Warm ``_record_light_cache`` and the shared ``VectorCorpus`` off-loop."""
+        cancel_event = cancelled if cancelled is not None else threading.Event()
+        try:
+            return await self._run_recoverable_database_operation(
+                self._prewarm_vector_corpus_sync,
+                provider_id,
+                dimension,
+                include_pending,
+                batch_size,
+                max_text_chars,
+                cancel_event,
+            )
+        except asyncio.CancelledError:
+            cancel_event.set()
+            raise
+
+    def _prewarm_vector_corpus_sync(
+        self,
+        provider_id: str,
+        dimension: int,
+        include_pending: bool,
+        batch_size: int,
+        max_text_chars: int,
+        cancelled: threading.Event,
+    ) -> dict[str, Any]:
+        from .vector_search import prewarm_vector_corpus_sync
+
+        return prewarm_vector_corpus_sync(
+            self,
+            provider_id=clean_text(provider_id, 160),
+            dimension=max(0, int(dimension or 0)),
+            include_pending=bool(include_pending),
+            batch_size=max(1, int(batch_size or 1200)),
+            max_text_chars=max(200, int(max_text_chars or 1200)),
+            cancelled=cancelled,
+        )
+
+    def schedule_startup_vector_corpus_warmup(
+        self,
+        *,
+        provider_id: str = "",
+        dimension: int = 0,
+        include_pending: bool = False,
+        batch_size: int = 1200,
+        max_text_chars: int = 1200,
+        settle_seconds: float = 0.5,
+    ) -> bool:
+        """Schedule a non-blocking, cancellable background prewarm for the shared corpus."""
+        norm_provider = clean_text(provider_id, 160)
+        norm_max_chars = max(200, int(max_text_chars or 1200))
+        norm_batch = max(1, int(batch_size or 1200))
+        norm_dim = max(0, int(dimension or 0))
+        delay = max(0.0, float(settle_seconds or 0.0))
+        warmup_key = ("__startup_corpus__", norm_provider, bool(include_pending), norm_max_chars)
+
+        async def _run_corpus_warmup(cancel_event: threading.Event) -> None:
+            try:
+                if delay > 0.0:
+                    await asyncio.sleep(delay)
+                if cancel_event.is_set() or self._closing or self._closed:
+                    return
+                await self.prewarm_vector_corpus(
+                    provider_id=norm_provider,
+                    dimension=norm_dim,
+                    include_pending=bool(include_pending),
+                    batch_size=norm_batch,
+                    max_text_chars=norm_max_chars,
+                    cancelled=cancel_event,
+                )
+            except asyncio.CancelledError:
+                cancel_event.set()
+                raise
+            except Exception as exc:
+                logger.debug(
+                    "[MemoryStore] startup vector corpus warmup skipped/failed: %s",
+                    exc,
+                )
+
+        return self._spawn_vector_warmup_task(warmup_key, _run_corpus_warmup)
 
     async def list_embedding_candidate_rows(
         self,
@@ -15727,10 +16677,27 @@ class MemoryStore(SummaryBatchStore):
         return await self._run_recoverable_database_operation(self._memory_revision_sync)
 
     def _memory_revision_sync(self) -> str:
-        with self._lock:
-            row = self._conn.execute(
+        with self._read_conn_sync() as conn:
+            row = conn.execute(
                 "SELECT revision FROM retrieval_revision WHERE singleton=1"
             ).fetchone()
+        if not row:
+            return "0"
+        return str(int(row["revision"] or 0))
+
+    async def acl_revision(self) -> str:
+        return await self._run_recoverable_database_operation(self._acl_revision_sync)
+
+    def _acl_revision_sync(self) -> str:
+        with self._read_conn_sync() as conn:
+            try:
+                row = conn.execute(
+                    "SELECT revision FROM acl_revision WHERE singleton=1"
+                ).fetchone()
+            except sqlite3.OperationalError:
+                row = conn.execute(
+                    "SELECT revision FROM retrieval_revision WHERE singleton=1"
+                ).fetchone()
         if not row:
             return "0"
         return str(int(row["revision"] or 0))
@@ -16165,8 +17132,8 @@ class MemoryStore(SummaryBatchStore):
             params.append(clean_text(session_id, 220))
         where = " WHERE " + " AND ".join(clauses) if clauses else ""
         params.append(max(1, min(500, int(limit or 50))))
-        with self._lock:
-            rows = self._conn.execute(
+        with self._read_conn_sync() as conn:
+            rows = conn.execute(
                 f"SELECT * FROM emotion_events{where} ORDER BY occurred_at DESC, revision DESC LIMIT ?",
                 params,
             ).fetchall()

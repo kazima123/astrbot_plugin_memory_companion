@@ -55,6 +55,27 @@ async def test_native_account_identity_keeps_the_actual_pair_readable(service, l
     )
 
 
+async def test_native_platform_type_is_distinct_from_the_configured_route_id(service, linkage):
+    authorize = linkage._registry.authorize_memory_read
+    route = "qq-home-adapter:FriendMessage:user-a"
+
+    def authorize_adapter(payload):
+        scope = authorize(payload)
+        member = scope["members"][0]
+        member.update(platform="qq-home-adapter", session_id=route)
+        member["memory_identity"]["platform_name"] = "aiocqhttp"
+        return scope
+
+    linkage._registry.authorize_memory_read = authorize_adapter
+    await add_memory(service, "allowed", session_id=route, platform="aiocqhttp")
+    await add_memory(service, "foreign-platform", session_id=route, platform="wechat_native")
+
+    result = await linkage._read(request())
+    assert [item["id"] for item in result["items"]] == ["allowed"], (
+        "the signed native platform must admit the original adapter type and exclude an identically named foreign window"
+    )
+
+
 @pytest.mark.parametrize("changes", [
     {"memory_type": "core_memory", "metadata": {"core_enabled": False, "persona_id": "persona-a"}},
     {"lifecycle": "raw_event"},

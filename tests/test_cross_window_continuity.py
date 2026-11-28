@@ -3,6 +3,7 @@ from __future__ import annotations
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,6 +19,7 @@ ROOT = bootstrap_package()
 
 from astrbot_plugin_memory_companion.core.models import SessionContext
 from astrbot_plugin_memory_companion.core.service import MemoryCompanionService
+from .test_source_capture_lifecycle_p1 import event
 
 
 class CrossWindowContinuityTests(unittest.IsolatedAsyncioTestCase):
@@ -112,6 +114,101 @@ class CrossWindowContinuityTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("先切少量流量观察", context)
         self.assertNotIn("其他群成员", context)
         self.assertNotIn("另一个 Bot", context)
+
+    async def test_group_to_group_keeps_only_the_same_user_public_words(self) -> None:
+        service = self.make_service()
+        now = datetime.now(timezone.utc)
+        await service.store.add_timeline_event(
+            event_type="user_message",
+            session_id="qq:GroupMessage:g1",
+            scope="group",
+            subject_id="u1",
+            object_id="g1",
+            content="她刚才说的那个方案真不怎么样。",
+            metadata=self.metadata(bot_id="b1", user_id="u1"),
+            occurred_at=(now - timedelta(minutes=3)).isoformat(timespec="seconds"),
+        )
+        await service.store.add_timeline_event(
+            event_type="bot_response",
+            session_id="qq:GroupMessage:g1",
+            scope="group",
+            subject_id="b1",
+            object_id="g1",
+            content="这是另一个群的 Bot 回复。",
+            metadata=self.metadata(bot_id="b1", user_id="u1"),
+            occurred_at=(now - timedelta(minutes=2)).isoformat(timespec="seconds"),
+        )
+        await service.store.add_timeline_event(
+            event_type="user_message",
+            session_id="qq:GroupMessage:g1",
+            scope="group",
+            subject_id="u2",
+            object_id="g1",
+            content="这是其他群成员说的话。",
+            metadata=self.metadata(bot_id="b1", user_id="u2"),
+            occurred_at=(now - timedelta(minutes=2)).isoformat(timespec="seconds"),
+        )
+        ctx = SessionContext(
+            session_id="qq:GroupMessage:g2",
+            scope="group",
+            platform="qq",
+            user_id="u1",
+            group_id="g2",
+            bot_id="b1",
+            message_text="我来了。",
+        )
+
+        context = await service._recent_cross_window_context(ctx)
+
+        self.assertIn("她刚才说的那个方案真不怎么样", context)
+        self.assertNotIn("另一个群的 Bot", context)
+        self.assertNotIn("其他群成员", context)
+        self.assertIn("其他群", context)
+
+        service.config.raw["conversation_memory_advanced"]["cross_window_group_to_group_enabled"] = False
+        self.assertEqual(
+            "", await service._recent_cross_window_context(ctx),
+            "关闭面板中的跨群衔接后，已有的其他群发言也不能注入当前群",
+        )
+
+    async def test_reliably_recorded_words_follow_both_windows_recall_and_acl(self) -> None:
+        service = self.make_service()
+        source = SessionContext(
+            session_id="qq:GroupMessage:g1", scope="group", platform="qq",
+            user_id="u1", group_id="g1", bot_id="b1", persona_id="persona-1",
+        )
+        reader = replace(source, session_id="qq:GroupMessage:g2", group_id="g2")
+        messages = (
+            (source, "确认交接安排"),
+            (replace(source, user_id="u2"), "其他成员的发言"),
+            (replace(source, bot_id="b2"), "另一个账号看到的发言"),
+            (replace(source, persona_id="other-persona"), "其他人格下的发言"),
+        )
+        for index, (context, text) in enumerate(messages):
+            receipt = await service.capture.incoming(event(text, f"native-{index}"), context)
+            self.assertEqual("committed", receipt["status"])
+        self.assertEqual("committed", service.capture.sent(source, "来源群的 Bot 回复", "reply-1")["status"])
+
+        recalled = await service._recent_cross_window_context(reader)
+        self.assertIn(messages[0][1], recalled)
+        for _, text in messages[1:]:
+            self.assertNotIn(text, recalled)
+        self.assertNotIn("来源群的 Bot 回复", recalled)
+        self.assertEqual("", await service._recent_cross_window_context(replace(reader, strict_session_only=True)))
+
+        options = service.config.raw["conversation_memory_advanced"]
+        options["cross_window_group_to_group_enabled"] = False
+        self.assertEqual("", await service._recent_cross_window_context(reader))
+        options["cross_window_group_to_group_enabled"] = True
+
+        for window_id in (source.group_id, reader.group_id):
+            await service.store.upsert_acl_policy(window_scope="group", window_id=window_id, recall_enabled=False)
+            self.assertEqual("", await service._recent_cross_window_context(reader))
+            await service.store.upsert_acl_policy(window_scope="group", window_id=window_id, recall_enabled=True)
+        await service.store.upsert_acl_rule(
+            owner_scope="group", owner_id=source.group_id, reader_scope="group", reader_id=reader.group_id, effect="deny",
+        )
+        self.assertEqual("", await service._recent_cross_window_context(reader))
 
     async def test_expired_group_context_is_not_returned(self) -> None:
         service = self.make_service()

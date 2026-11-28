@@ -18,6 +18,7 @@ from .core.companion_linkage import CompanionMemoryLinkage
 from .core.models import json_dumps
 from .core.event_query import bind_event_tool_schema
 from .core.latency import (
+    MAX_HOOK_MODEL_CALL_WAIT_SECONDS,
     MAX_MEMORY_HOOK_BUDGET_SECONDS,
     await_with_memory_hook_budget,
     bounded_memory_hook_budget_seconds,
@@ -26,7 +27,7 @@ from .core.query_session import bind_query_tool_schema, bind_query_tool_v3_schem
 from .core.service import MemoryCompanionService
 
 PLUGIN_NAME = "astrbot_plugin_memory_companion"
-PLUGIN_VERSION = "2.6.6a"
+PLUGIN_VERSION = "2.6.9a"
 
 _ACTIVE_BRIDGE: MemoryCompanionBridge | None = None
 
@@ -89,7 +90,7 @@ class MemoryCompanionPlugin(Star):
         data_dir = _prepare_data_dir()
         self.service = MemoryCompanionService(
             context=context,
-            config=config or {},
+            config=config,
             plugin_root=Path(__file__).resolve().parent,
             data_dir=data_dir,
             defer_database_initialization=True,
@@ -206,6 +207,7 @@ class MemoryCompanionPlugin(Star):
             except Exception as exc:  # pragma: no cover - 注册失败不降级插件
                 logger.debug("[MemoryCompanion] companion linkage start failed: %s", exc)
             self.service.capture.start()
+            self.service.schedule_startup_vector_warmup()
         except Exception:
             # 初始化失败只降级本插件：宿主 star_manager 外层是 except BaseException，
             # 这里不捕就会让整个插件加载失败，用户其它功能一起陪葬。
@@ -287,7 +289,8 @@ class MemoryCompanionPlugin(Star):
     async def on_llm_request(self, event: AstrMessageEvent, req: ProviderRequest):
         """LLM 请求前钩子：注入记忆上下文，支持可配置的熔断预算。
 
-        插件自身处理预算最多为 1 秒，不含记忆 Provider 的模型调用等待。
+        预算只覆盖插件自身工作（默认 1 秒，上限 3 秒），不含记忆 Provider 的
+        模型调用等待。
         """
         if getattr(self, "_terminated", False) or getattr(self, "_init_failed", False):
             return
@@ -305,6 +308,7 @@ class MemoryCompanionPlugin(Star):
             await await_with_memory_hook_budget(
                 initialize_and_handle_request(),
                 budget,
+                max_model_call_wait_seconds=MAX_HOOK_MODEL_CALL_WAIT_SECONDS,
             )
         except asyncio.TimeoutError:
             logger.warning(
@@ -312,10 +316,12 @@ class MemoryCompanionPlugin(Star):
                 stage,
                 budget,
             )
+            self.service.ensure_request_prefix_contracts_on_fallback(event, req)
         except Exception:
             logger.exception(
                 "[MemoryCompanion] on_llm_request 钩子异常，本轮放行"
             )
+            self.service.ensure_request_prefix_contracts_on_fallback(event, req)
 
     @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE, priority=1000)
     async def on_group_message(self, event: AstrMessageEvent):

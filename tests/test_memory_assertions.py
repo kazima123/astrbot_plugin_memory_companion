@@ -115,8 +115,12 @@ class _Provider:
     def __init__(self, payload):
         self.payload = payload
         self.calls = 0
+        self.grounding_calls = 0
 
     async def text_chat(self, **kwargs):
+        if kwargs.get("system_prompt", "").startswith("你是独立的记忆事实核对员。"):
+            self.grounding_calls += 1
+            return SimpleNamespace(completion_text='{"supported":true,"issues":[]}')
         self.calls += 1
         return SimpleNamespace(completion_text=json.dumps(self.payload, ensure_ascii=False))
 
@@ -415,7 +419,15 @@ class AssertionPipelineTests(unittest.IsolatedAsyncioTestCase):
                     subject_id=CTX.user_id, object_id=CTX.bot_id, content=content,
                     metadata={"sender_name": "naliling"},
                     occurred_at=f"2026-10-03T20:{index:02d}:00+08:00"))
-            provider = _Provider(_payload(event_ids))
+            supported_values = {
+                "累的时候会咬后槽牙", "喜欢喝冰美式且不加糖",
+                "不能吃香菜", "母亲的忌日是每年十一月三号",
+            }
+            payload = _payload(event_ids)
+            payload["assertions"] = [
+                item for item in payload["assertions"] if item["value"] in supported_values
+            ]
+            provider = _Provider(payload)
 
             async def attempts(*args, **kwargs):
                 return [{"provider": provider, "provider_id": "0", "source": "primary"}]
@@ -423,8 +435,9 @@ class AssertionPipelineTests(unittest.IsolatedAsyncioTestCase):
             service._summary_provider_attempts = attempts
             summary_id = await service.maybe_summarize_session(CTX)
             self.assertTrue(summary_id)
-            # One provider call covers both layers.
+            # One generation covers both layers, then the verifier reviews them together.
             self.assertEqual(1, provider.calls)
+            self.assertEqual(1, provider.grounding_calls)
 
             rows = service.store._conn.execute(
                 "SELECT content AS content, "
@@ -433,9 +446,7 @@ class AssertionPipelineTests(unittest.IsolatedAsyncioTestCase):
                 "FROM memories WHERE memory_type=? ORDER BY dimension", (ASSERTION_MEMORY_TYPE,)
             ).fetchall()
             values = {row["content"] for row in rows}
-            self.assertIn("累的时候会咬后槽牙", values)
-            self.assertIn("不能吃香菜", values)
-            self.assertNotIn("养了三只仓鼠每天早上喂", values)
+            self.assertEqual(supported_values, values)
 
             # Only the whitelisted dimensions may leave their window.
             cross = {row["dimension"]: row["cross_scene"] for row in rows}

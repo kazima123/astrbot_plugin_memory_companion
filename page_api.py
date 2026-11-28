@@ -6,7 +6,6 @@ import copy
 import json
 import hashlib
 import inspect
-import logging
 import mimetypes
 import re
 import sqlite3
@@ -26,6 +25,7 @@ try:
 except Exception:  # pragma: no cover - optional in isolated page tests.
     astrbot_web_request = None
 
+from .core.astrbot_compat import logger
 from .core.bridge import serialize_memory
 from .core.capability_probe import CAPABILITY_SNAPSHOT_FIELDS
 from .core.coordination_status import build_coordination_status, project_p6_status
@@ -34,6 +34,7 @@ from .core.local_time import local_tz
 from .core.memory_atom import DURABILITY_LEVELS, SENSITIVITY_LEVELS, VALIDITY_STATUSES
 from .core.absorb import RELATION_SOURCE_USER, merge_relation_profile
 from .core.models import EntityRef, SessionContext, clean_text
+from .core.operations import persist_runtime_config
 from .core.person_weight import clamp_weight
 from .core.store import MemoryStoreUnavailableError
 from .companion_page_bridge import (
@@ -46,8 +47,6 @@ from .companion_page_bridge import (
 
 PLUGIN_NAME = "astrbot_plugin_memory_companion"
 PAGE_API_PREFIXES = (f"/{PLUGIN_NAME}/page",)
-
-logger = logging.getLogger("MemoryCompanion.PageAPI")
 
 # Windows 绝对路径（盘符或 UNC）：非 Windows 平台上必须显式拒绝，
 # 否则 Path() 会把它当成普通相对路径拼到当前目录下。
@@ -222,6 +221,7 @@ MEMORY_VISIBILITY_FILTERS = {
     "restricted": ("restricted", "internal"),
 }
 UI_ENDPOINT_EXPOSURE = {
+    "/maintenance/summary_admission": {"exposure": "advanced", "reason": "管理员通过受保护的维护入口暂停、限量试跑或恢复记忆整理"},
     "/ui/capabilities": {"exposure": "internal", "reason": "前端启动时用于自校验，不作为业务按钮"},
     "/memory/visibility": {"exposure": "compat", "reason": "由统一 memory/update 表单覆盖"},
     "/memory/lifecycle": {"exposure": "compat", "reason": "由统一 memory/update 表单覆盖"},
@@ -348,6 +348,7 @@ UI_READ_ENDPOINTS = frozenset(
         "/maintenance/audit/preview",
         "/maintenance/audit/status",
         "/maintenance/summary_batches",
+        "/maintenance/summary_status",
         "/import/livingmemory/preview",
         "/persona-state",
         # 双方法路由：GET 只读状态，POST 才落盘，按请求方法分档。
@@ -381,6 +382,7 @@ UI_WRITE_ENDPOINTS = frozenset(
         "/maintenance/repair_livingmemory_content",
         "/maintenance/release_summary_batch",
         "/maintenance/release_summary_batches",
+        "/maintenance/summary_admission",
         "/ui-preferences/save",
         # 双方法路由的写分支（GET 分支只读，见 UI_READ_ENDPOINTS）。
         "/operations/preset",
@@ -532,6 +534,8 @@ class PluginPageApi:
             ("/maintenance/clear_scope", self.clear_scope, ["POST"], "MemoryCompanion Page clear scoped memory data"),
             ("/maintenance/release_summary_batch", self.release_summary_batch, ["POST"], "MemoryCompanion Page release quarantined summary batch"),
             ("/maintenance/summary_batches", self.summary_batches, ["GET"], "MemoryCompanion Page list quarantined summary batches"),
+            ("/maintenance/summary_status", self.summary_status, ["GET"], "MemoryCompanion Page read-only recovery waits"),
+            ("/maintenance/summary_admission", self.summary_admission, ["POST"], "MemoryCompanion Page control summary admission"),
             ("/maintenance/release_summary_batches", self.release_summary_batches, ["POST"], "MemoryCompanion Page bulk release quarantined summary batches"),
             ("/import/livingmemory/preview", self.import_preview, ["GET"], "MemoryCompanion Page import preview"),
             ("/import/livingmemory/run", self.import_run, ["POST"], "MemoryCompanion Page import run"),
@@ -2833,15 +2837,15 @@ class PluginPageApi:
             "embedding_backfill_enabled": bool(payload.get("embedding_backfill_enabled", True)),
             "embedding_backfill_batch_size": max(1, self._int(payload.get("embedding_backfill_batch_size"), 50)),
         }
-        raw.setdefault("retrieval", {})
-        if not isinstance(raw["retrieval"], dict):
-            raw["retrieval"] = {}
-        raw["retrieval"].update(core_values)
-        raw.setdefault("retrieval_advanced", {})
-        if not isinstance(raw["retrieval_advanced"], dict):
-            raw["retrieval_advanced"] = {}
-        raw["retrieval_advanced"].update(advanced_values)
-        self._write_plugin_config(raw)
+        retrieval = raw.get("retrieval")
+        retrieval_advanced = raw.get("retrieval_advanced")
+        self._write_plugin_config(
+            {
+                "retrieval": (retrieval if isinstance(retrieval, dict) else {}) | core_values,
+                "retrieval_advanced": (retrieval_advanced if isinstance(retrieval_advanced, dict) else {})
+                | advanced_values,
+            }
+        )
         return self._ok(
             {
                 "retrieval": {
@@ -2956,15 +2960,13 @@ class PluginPageApi:
                 403,
             )
 
-        target = raw.setdefault(module, {})
-        if not isinstance(target, dict):
-            target = {}
-            raw[module] = target
+        current = raw.get(module)
+        target = dict(current) if isinstance(current, dict) else {}
         for key, item_schema in items.items():
             if key not in values or not isinstance(item_schema, dict):
                 continue
             target[key] = self._coerce_config_value(values.get(key), item_schema)
-        self._write_plugin_config(raw)
+        self._write_plugin_config({module: target})
         return self._ok(
             {
                 "module": module,
@@ -4186,6 +4188,36 @@ class PluginPageApi:
                 rows.append(f"{window} {cleaned}".strip() if window else cleaned)
         return rows
 
+    async def summary_status(self):
+        if not self._is_bound_dashboard_admin():
+            return self._admin_required_response()
+        return self._ok({"status": await self.plugin.service.summary_recovery_status()})
+
+    async def summary_admission(self):
+        """Operate on the live service through the existing admin/CSRF guard."""
+        if self._dashboard_admin_state() != "allowed":
+            return self._admin_required_response()
+        payload = await self._json()
+        action = payload.get("action")
+        service = self.plugin.service
+        if action == "pause":
+            state = await service.pause_summary_admission()
+        elif action == "trial":
+            # This transport deliberately exposes only the reviewed five-ID
+            # operation, never caller-provided IDs, force or budget overrides.
+            state = await service.run_summary_recovery_trial(limit=5)
+        elif action == "resume":
+            await service.resume_summary_admission()
+            state = service._summary_admission.state
+        else:
+            return self._err("action 必须为 pause（暂停）、trial（最多五批试跑）或 resume（恢复）", 400)
+        return self._ok({"data": {
+            "mode": state["mode"],
+            "selected_batches": len(state.get("batches", [])),
+            "attempted_batches": len(state.get("results", [])),
+            "stop_reason": state.get("stop_reason", ""),
+        }})
+
     async def maintenance(self):
         result = await self.plugin.service.sleep_maintenance(reason="page_maintenance")
         return self._ok({"data": result})
@@ -4474,31 +4506,8 @@ class PluginPageApi:
             return "", f"{label}（{key}）最长 {limit} 个字符"
         return clean_text(text, limit), ""
 
-    def _write_plugin_config(self, raw: dict[str, Any]) -> None:
-        path = self._plugin_config_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        import os
-        import tempfile
-        fd, tmp_path = tempfile.mkstemp(
-            suffix=".tmp",
-            prefix=path.stem,
-            dir=str(path.parent),
-        )
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(raw, f, ensure_ascii=False, indent=2)
-            os.replace(tmp_path, str(path))
-        except Exception:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
-            raise
-
-    def _plugin_config_path(self) -> Path:
-        data_dir = Path(getattr(self.plugin.service, "data_dir", ""))
-        root = data_dir.parent.parent if data_dir.parent.name == "plugin_data" else data_dir.parent
-        return root / "config" / f"{PLUGIN_NAME}_config.json"
+    def _write_plugin_config(self, updates: dict[str, Any]) -> None:
+        persist_runtime_config(self.plugin.service.config.raw, updates)
 
     def _load_config_schema(self) -> dict[str, Any]:
         path = Path(__file__).with_name("_conf_schema.json")

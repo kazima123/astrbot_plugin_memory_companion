@@ -17,14 +17,12 @@ private_companion 7.x（内部领域标识 ``private_companion.v2``）在宿主 
 from __future__ import annotations
 
 import asyncio
-import logging
 from collections.abc import Mapping
 from typing import Any
 
+from .astrbot_compat import logger
 from .memory_lifecycle import evaluate_memory_lifecycle
 from .models import SessionContext
-
-logger = logging.getLogger(__name__)
 
 REGISTRY_ATTRIBUTE = "_private_companion_memory_providers"
 PROVIDER_API_VERSION = "companion.external-memory.v1"
@@ -208,9 +206,11 @@ class CompanionMemoryLinkage:
             # The host attests each native session. Apply our ordinary recall
             # policy in that original session before returning linked results.
             for member in scope["members"]:
+                identity = member["memory_identity"]
                 ctx = SessionContext(scope="private", session_id=member["session_id"],
-                    user_id=member["native_account_id"], platform=member["platform"],
-                    bot_id=member["memory_identity"]["owner_bot_id"], persona_id=scope["persona_id"])
+                    user_id=member["native_account_id"],
+                    platform=identity.get("platform_name") or member["platform"],
+                    bot_id=identity["owner_bot_id"], persona_id=scope["persona_id"])
                 if not service._scope_feature_enabled(ctx, "recall"):
                     if ctx.user_id == scope["reader_user_id"]:
                         return {**raw, "records": []}

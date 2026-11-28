@@ -4,11 +4,23 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timezone
 import json
-import logging
 import secrets
 
+from .astrbot_compat import logger
 from .models import SessionContext, utc_now
 from .source_capture import SourceCapture, digest
+
+
+async def _in_thread(function, *args, **kwargs):
+    """Run one synchronous store write unit outside the event loop.
+
+    Every capture write path takes the store's threading lock and opens its own
+    ``BEGIN IMMEDIATE`` transaction, so the work is pure blocking I/O: running it
+    on the loop thread would stall every other session for as long as SQLite
+    needs to commit. Only plain values cross the thread boundary — the callables
+    passed in are closed over service state and never touch the event loop.
+    """
+    return await asyncio.to_thread(function, *args, **kwargs)
 
 
 class CaptureRuntime:
@@ -63,7 +75,7 @@ class CaptureRuntime:
         if old is not None:
             return old
         s=self.service
-        if not self.source_capture_enabled():
+        if not await _in_thread(self.source_capture_enabled):
             return None
         if (not s.config.bool('memory_capture.reliable_sources_enabled',True)
                 or getattr(event,'private_companion_req036_denied',False)
@@ -91,47 +103,60 @@ class CaptureRuntime:
             message_at=datetime.fromtimestamp(float(stamp),timezone.utc).isoformat() if stamp else ''
         except (TypeError,ValueError,OverflowError,OSError):
             message_at=''
+        request = dict(body=body, source_message_at=message_at, observed_at=utc_now(),
+                       speaker_name=ctx.user_name[:120], reply_context=reply_context)
+        authorize = lambda: self.allowed(identity)
         try:
-            prepared=self.store.prepare(identity,body=body,source_message_at=message_at,observed_at=utc_now(),
-                                        speaker_name=ctx.user_name[:120], reply_context=reply_context)
-            authorize=lambda: self.allowed(identity)
-            result=self.store.stage(prepared,generation=self.generation,authorize=authorize)
-            if result['status'] in {'staged','uncertain','retry_due'}:
-                result=self.store.commit(prepared['operation'],generation=self.generation,authorize=authorize)
-            setattr(event,'_memory_capture_receipt',result)
-            self.wake.set()
-            return result
+            fast_commit = getattr(self.store, 'stage_and_commit_incoming', None)
+            store_dict = getattr(self.store, '__dict__', {})
+            if callable(fast_commit) and not any(name in store_dict for name in ('prepare', 'stage', 'commit')):
+                result = await _in_thread(fast_commit, identity, **request,
+                                          generation=self.generation, authorize=authorize)
+            else:
+                result = await _in_thread(self._commit_submission, identity, request, authorize)
         except (ValueError,UnicodeError) as exc:
             result={'status':'held','reason':str(exc),'durably_staged':False}
+            self.last_error=result['reason']
         except Exception as exc:
             result={'status':'uncertain','reason':type(exc).__name__}
+            self.last_error=result['reason']
         setattr(event,'_memory_capture_receipt',result)
-        self.last_error=result['reason']
         self.wake.set()
         return result
 
     def sent(self, ctx, text, source_id):
-        """Called by the native sender only after its send call returned."""
+        """Commit the returned send before the synchronous native observer exits."""
         identity = self.identity(ctx, direction='outgoing', message='sent:' + source_id)
         try:
-            result = self.submit(identity, dict(body=text, observed_at=utc_now(),
-                                               evidence='adapter_completed', speaker_name='Bot'))
+            if not self.allowed(identity):
+                return {'status': 'excluded', 'reason': 'capture_disabled'}
+            request = dict(body=text, observed_at=utc_now(), evidence='adapter_completed', speaker_name='Bot')
+            result = self._commit_submission(identity, request, lambda: self.allowed(identity))
+            self._submission_finished(identity, result)
         except Exception as exc:
             self.last_error = type(exc).__name__
-            logging.getLogger(__name__).warning('Sent reply capture failed: %s', type(exc).__name__)
+            logger.warning('Sent reply capture failed: %s', self.last_error)
             return {'status': 'uncertain', 'reason': self.last_error}
         if result.get('status') not in {'committed', 'excluded'}:
-            logging.getLogger(__name__).warning('Sent reply capture pending: %s', result.get('status'))
+            logger.warning('Sent reply capture pending: %s', result.get('status'))
         return result
 
-    def submit(self, identity, request, *, authorize=lambda: True):
+    async def submit(self, identity, request, *, authorize=lambda: True):
         if not self.allowed(identity) or not authorize():
             return {'status':'excluded','reason':'capture_disabled'}
-        prepared=self.store.prepare(identity,**request)
-        check=lambda: self.allowed(identity) and authorize()
-        result=self.store.stage(prepared,generation=self.generation,authorize=check)
+        check = lambda: self.allowed(identity) and authorize()
+        result = await _in_thread(self._commit_submission, identity, request, check)
+        self._submission_finished(identity, result)
+        return result
+
+    def _commit_submission(self, identity, request, authorize):
+        prepared = self.store.prepare(identity, **request)
+        result = self.store.stage(prepared, generation=self.generation, authorize=authorize)
         if result['status'] in {'staged','uncertain','retry_due'}:
-            result=self.store.commit(prepared['operation'],generation=self.generation,authorize=check)
+            result = self.store.commit(prepared['operation'], generation=self.generation, authorize=authorize)
+        return result
+
+    def _submission_finished(self, identity, result):
         if result.get('status')=='committed' and identity['direction']=='outgoing' and hasattr(self.service,'_summary_workers'):
             ctx=SessionContext(scope=identity['scope'],session_id=identity['session'],platform=identity['platform'],
                                bot_id=identity['bot'],persona_id=identity['persona'],
@@ -144,28 +169,47 @@ class CaptureRuntime:
                 # turn its receipt into an uncertain source-write result.
                 self.last_error=type(exc).__name__
         self.wake.set()
-        return result
 
     async def loop(self):
         while not getattr(self.service,'_closing',False):
             self.wake.clear()
             try:
-                self.store.purge_expired()
+                await _in_thread(self.store.purge_expired)
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:
                 self.last_error=type(exc).__name__
-            rows=self.store.due()
+            try:
+                rows=await _in_thread(self.store.due)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self.last_error=type(exc).__name__
+                logger.debug('[MemoryCompanion] 读取待重试采集队列失败: error=%s', exc)
+                rows=[]
             for row in rows:
                 try:
                     payload=json.loads(row['envelope']); identity=payload['identity']
                     if not self.allowed(identity):
-                        self.store.exclude_pending(row['operation'])
+                        await _in_thread(self.store.exclude_pending,row['operation'])
                     else:
-                        self.store.commit(row['operation'],generation=self.generation,authorize=lambda: self.allowed(identity))
+                        await _in_thread(self.store.commit,row['operation'],generation=self.generation,
+                                         authorize=lambda: self.allowed(identity))
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
                     self.last_error=type(exc).__name__
-                    self.store.retry(row['operation'],self.generation)
+                    try:
+                        await _in_thread(self.store.retry,row['operation'],self.generation)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as retry_exc:
+                        self.last_error=type(retry_exc).__name__
+                        logger.warning(
+                            '[MemoryCompanion] 采集重试记账失败: operation=%s error=%s',
+                            row.get('operation', '') if isinstance(row, dict) else '',
+                            retry_exc,
+                        )
             if len(rows)>=8:
                 await asyncio.sleep(0)
                 continue
