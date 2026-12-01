@@ -420,6 +420,8 @@ class SourceCapture:
         }
         if payload.get('speaker_name'):
             metadata['sender_name'] = payload['speaker_name']
+            if kind == 'user_message':
+                metadata['participant_user_name'] = payload['speaker_name']
         metadata.update(payload.get('reply_context', {}))
         merge_source_surface(
             metadata,
