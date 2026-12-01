@@ -21,6 +21,7 @@ from .tool_schema import project_tool_schema
 PROFILE = "memory.local-query-session.v1"
 PROFILE_V3 = "memory.local-query-session.v3"
 TOOL_NAME = "memory_companion_query"
+DISCOVER_TOOL_NAME = "memory_companion_discover_sources"
 OPERATIONS = ("recall", "sources", "navigate", "events")
 OPERATIONS_V3 = (*OPERATIONS, "discover")
 SOURCE_DISCOVERY_PROFILE = "memory.local-source-discovery.v1"
@@ -342,6 +343,31 @@ def _v3_binding_matches(service: Any, event: Any, ctx: Any) -> bool:
         return False
 
 
+def _invalid_arguments_feedback(operation: Any, params: Any, *, status_with_notes: bool = False) -> dict[str, str]:
+    """Produce concise self-correcting detail/hint for invalid_query_arguments."""
+    if operation == "sources":
+        from .source_query import diagnose_source_query_parameters
+        detail, hint = diagnose_source_query_parameters(params)
+        return {"detail": detail[:240], "hint": hint[:240]}
+    hint_map = {
+        "recall": "recall 需要非空字符串 query 与可选 1-10 的整数 top_k。",
+        "navigate": "navigate 需要合法的 action 及对应参数（query/cue/tag/memory_ids）。",
+        "events": "events 需要包含完整必填字段的 plan 对象。",
+        "discover": "discover 需要非空字符串 query，时间上下界须为带时区 ISO 8601。",
+        "status": (
+            "status 可省略参数，或提供最多 24 个不同的有效 note_ids。"
+            if status_with_notes else "status 无需参数（省略或传空对象 {}）。"
+        ),
+    }
+    hint = hint_map.get(operation) if isinstance(operation, str) else None
+    if hint:
+        return {"detail": "parameters 格式不符合该操作的要求。", "hint": hint}
+    return {
+        "detail": "operation 必须是受支持的操作名称。",
+        "hint": "请核对 operation（status/recall/sources/navigate/events）及对应 parameters 对象格式。",
+    }
+
+
 async def execute(service: Any, event: Any, operation: str = "status", parameters: Any = None,
                   *, _notes: bool = False, query_note: Any = None) -> dict[str, Any]:
     result = {"profile": PROFILE, "ok": False, "operation": operation if operation in (*OPERATIONS, "status") else "status", "operation_id": None,
@@ -357,14 +383,27 @@ async def execute(service: Any, event: Any, operation: str = "status", parameter
     note_ids = None
     if _notes and operation == "status":
         from jsonschema import Draft202012Validator
-        if not Draft202012Validator(query_notes.status_parameters()).is_valid(params):
-            return {**result, "error": "invalid_query_arguments"}
+        status_validator = Draft202012Validator(query_notes.status_parameters())
+        if not status_validator.is_valid(params):
+            return {
+                **result,
+                "error": "invalid_query_arguments",
+                **_invalid_arguments_feedback("status", params, status_with_notes=True),
+            }
         note_ids, params = params.get("note_ids"), {}
     if _notes and query_note is not None and operation != "sources":
         return {**result, "error": "query_note_requires_sources"}
+    if operation == "sources" and isinstance(params, dict):
+        from .source_query import normalize_source_query_parameters
+        params = normalize_source_query_parameters(params)
     payload = {"operation": operation, "parameters": params}
-    if not request_validator().is_valid(payload):
-        return {**result, "error": "invalid_query_arguments"}
+    validator = request_validator()
+    if not validator.is_valid(payload):
+        return {
+            **result,
+            "error": "invalid_query_arguments",
+            **_invalid_arguments_feedback(operation, params),
+        }
     raw_ctx = await service.identity.resolve_event_context(event)
     ctx = service._normalized_session_context(raw_ctx)
     if not service._scope_feature_enabled(ctx, "recall"):
@@ -448,14 +487,27 @@ async def execute_v3(service: Any, event: Any, operation: str = "status", parame
     note_ids = None
     if _notes and normalized_operation == "status":
         from jsonschema import Draft202012Validator
-        if not Draft202012Validator(query_notes.status_parameters()).is_valid(params):
-            return {**result, "error": "invalid_query_arguments"}
+        status_validator = Draft202012Validator(query_notes.status_parameters())
+        if not status_validator.is_valid(params):
+            return {
+                **result,
+                "error": "invalid_query_arguments",
+                **_invalid_arguments_feedback("status", params, status_with_notes=True),
+            }
         note_ids, params = params.get("note_ids"), {}
     if _notes and query_note is not None and normalized_operation != "sources":
         return {**result, "error": "query_note_requires_sources"}
+    if normalized_operation == "sources" and isinstance(params, dict):
+        from .source_query import normalize_source_query_parameters
+        params = normalize_source_query_parameters(params)
     payload = {"operation": operation, "parameters": params}
-    if not request_validator_v3().is_valid(payload):
-        return {**result, "error": "invalid_query_arguments"}
+    validator_v3 = request_validator_v3()
+    if not validator_v3.is_valid(payload):
+        return {
+            **result,
+            "error": "invalid_query_arguments",
+            **_invalid_arguments_feedback(operation, params),
+        }
 
     raw_ctx = await service.identity.resolve_event_context(event)
     ctx = service._normalized_session_context(raw_ctx)
@@ -753,12 +805,18 @@ def offer_query_tool(service: Any, req: Any, ctx: Any, event: Any) -> None:
         req.func_tool = clone
     wrapper = next((t for t in tools if t.name == TOOL_NAME and getattr(t, "active", True)), None)
     if wrapper is None:
+        if any(getattr(t, "name", "") == DISCOVER_TOOL_NAME for t in tools):
+            clone = copy(toolset)
+            clone.tools = [t for t in tools if getattr(t, "name", "") != DISCOVER_TOOL_NAME]
+            req.func_tool = clone
         return
     bound = wrapper.parameters.get("properties", {}).get("operation", {}).get("enum", [])
     source_tools = tools
     if not enabled(service) or not service._memory_reconstruction_enabled(ctx) or "status" not in bound:
         clone = copy(toolset)
-        clone.tools = [t for t in source_tools if t.name != TOOL_NAME]
+        clone.tools = [
+            t for t in source_tools if getattr(t, "name", "") not in {TOOL_NAME, DISCOVER_TOOL_NAME}
+        ]
         req.func_tool = clone
         return
     allowed = [op for op in OPERATIONS if any(t.name == "memory_companion_" + op and getattr(t, "active", True)
@@ -770,7 +828,9 @@ def offer_query_tool(service: Any, req: Any, ctx: Any, event: Any) -> None:
         allowed.append("discover")
     if not allowed or event is None:
         clone = copy(toolset)
-        clone.tools = [t for t in source_tools if t.name != TOOL_NAME]
+        clone.tools = [
+            t for t in source_tools if getattr(t, "name", "") not in {TOOL_NAME, DISCOVER_TOOL_NAME}
+        ]
         req.func_tool = clone
         return
     projected = copy(wrapper)
@@ -808,7 +868,11 @@ def offer_query_tool(service: Any, req: Any, ctx: Any, event: Any) -> None:
                 event._memory_query_notes = service._reconstruction_budget_key(event, ctx)
     projected.parameters = project_tool_schema(projected.parameters)
     clone = copy(toolset)
-    clone.tools = [projected if t is wrapper else t for t in tools]
+    clone.tools = [
+        projected if t is wrapper else t
+        for t in tools
+        if discover_available or getattr(t, "name", "") != DISCOVER_TOOL_NAME
+    ]
     req.func_tool = clone
     turn_key = service._reconstruction_budget_key(event, ctx)
     event._memory_query_operations = (turn_key, {"status", *allowed})

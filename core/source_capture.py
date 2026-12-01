@@ -15,6 +15,7 @@ import time
 
 from .models import utc_now
 from .sensitive_data import redact_sensitive_text
+from .source_surface import merge_source_surface
 from .message_sources import suppressed
 from .source_evidence import message_source_version
 
@@ -89,17 +90,23 @@ def initialize(db):
         db.execute('ALTER TABLE capture_chunks ADD COLUMN created_at REAL NOT NULL DEFAULT 0')
     if 'expires_at' not in columns:
         db.execute('ALTER TABLE capture_chunks ADD COLUMN expires_at REAL NOT NULL DEFAULT 0')
+    db.execute('CREATE INDEX IF NOT EXISTS idx_capture_chunks_expires ON capture_chunks(expires_at) WHERE expires_at>0')
+    db.execute("CREATE INDEX IF NOT EXISTS idx_capture_operations_pending ON capture_operations(state) WHERE envelope!='{}'")
+    db.execute('CREATE INDEX IF NOT EXISTS idx_capture_operations_created ON capture_operations(state, created)')
     db.execute("INSERT OR IGNORE INTO capture_runtime VALUES ('installation',?)", (secrets.token_hex(24),))
     db.execute("INSERT OR IGNORE INTO capture_runtime VALUES ('digest_key',?)", (secrets.token_hex(32),))
     db.commit()
 
 
 class SourceCapture:
-    def __init__(self, store, *, default_enabled=True, retention_seconds=DEFAULT_RETENTION_SECONDS):
+    def __init__(self, store, *, default_enabled=True, retention_seconds=DEFAULT_RETENTION_SECONDS, surface_rules=None):
         self.store = store
         self.db = store._conn
         self.default_enabled = bool(default_enabled)
         self.retention_seconds = max(0, int(retention_seconds))
+        # Callable returning {known_prefixes, known_platforms}; None keeps the
+        # built-in set, which is the behaviour before registration existed.
+        self._surface_rules = surface_rules
         with store._lock:
             self.installation = self.db.execute("SELECT value FROM capture_runtime WHERE key='installation'").fetchone()[0]
             self._digest_key = bytes.fromhex(self.db.execute("SELECT value FROM capture_runtime WHERE key='digest_key'").fetchone()[0])
@@ -254,6 +261,15 @@ class SourceCapture:
     def purge_expired(self, now=None):
         """Delete retained bodies past their expiry; timeline projections stay untouched."""
         deadline = time.time() if now is None else float(now)
+        read_ctx = getattr(self.store, '_read_conn_sync', None)
+        if callable(read_ctx):
+            with read_ctx() as conn:
+                has_expired = conn.execute(
+                    'SELECT 1 FROM capture_chunks WHERE expires_at>0 AND expires_at<=? LIMIT 1',
+                    (deadline,),
+                ).fetchone()
+            if has_expired is None:
+                return {'deleted_chunks': 0, 'sources': 0, 'at': deadline}
         with self.store._lock, self.store._transaction_sync():
             rows = self.db.execute('SELECT source_key,count(*) AS n FROM capture_chunks '
                                    'WHERE expires_at>0 AND expires_at<=? GROUP BY source_key', (deadline,)).fetchall()
@@ -261,6 +277,25 @@ class SourceCapture:
             if deleted:
                 self.db.execute('DELETE FROM capture_chunks WHERE expires_at>0 AND expires_at<=?', (deadline,))
         return {'deleted_chunks': deleted, 'sources': len(rows), 'at': deadline}
+
+    def prune_completed_operations(self, *, older_than_seconds=7 * 86400, limit=2000, now=None):
+        """Remove aged terminal capture_operations receipts to prevent unbounded growth."""
+        cutoff = (time.time() if now is None else float(now)) - max(3600.0, float(older_than_seconds or (7 * 86400)))
+        safe_limit = max(1, int(limit or 2000))
+        with self.store._lock, self.store._transaction_sync():
+            cur = self.db.execute(
+                """DELETE FROM capture_operations
+                   WHERE operation IN (
+                       SELECT operation FROM capture_operations
+                       WHERE state IN ('committed', 'excluded', 'expired')
+                         AND envelope='{}'
+                         AND created < ?
+                       ORDER BY created ASC
+                       LIMIT ?
+                   )""",
+                (cutoff, safe_limit),
+            )
+            return max(0, int(cur.rowcount or 0))
 
     def stage(self, prepared, *, generation, authorize=lambda: True, expires=None):
         operation, key, ph = (prepared[k] for k in ('operation', 'source_key', 'payload_digest'))
@@ -314,19 +349,86 @@ class SourceCapture:
             else:
                 self.db.execute("UPDATE capture_operations SET state='held' WHERE operation=?", (operation,))
             return {'status': 'conflict', 'operation': operation, 'reason': 'source_revision_changed'}
-        timeline_id = existing['timeline_id'] if existing else 'tl_' + key
-        metadata = dict(
-            platform=identity['platform'], owner_bot_id=identity['bot'], bot_id=identity['bot'],
-            persona_id=identity['persona'], message_id=identity['message'], capture_profile=PROFILE,
-            capture_truncated=False, source_key=key, capture_revision=payload['revision'],
-            source_message_at=payload['source_message_at'], observed_at=payload['observed_at'],
-            delivery_evidence=payload['evidence'], media=payload['media'],
-            redaction=payload['redaction'], capture_processing=payload['processing'],
+        kind = 'user_message' if identity['direction'] == 'incoming' else 'bot_response'
+        adopted_row = None
+        if existing is None and identity['message'] and not identity['message'].startswith('observed:'):
+            adopted_row = self.db.execute(
+                '''SELECT id, metadata FROM timeline
+                   WHERE event_type=?
+                     AND session_id=?
+                     AND subject_id=?
+                     AND object_id=?
+                     AND message_id=?
+                     AND (bot_id='' OR bot_id=?)
+                     AND LOWER(COALESCE(CASE WHEN json_valid(metadata) THEN json_extract(metadata, '$.platform') ELSE '' END, '')) IN ('', LOWER(?))
+                     AND COALESCE(CASE WHEN json_valid(metadata) THEN json_extract(metadata, '$.persona_id') ELSE '' END, '') IN ('', 'legacy', ?)
+                     AND id NOT IN (SELECT timeline_id FROM capture_sources)
+                   ORDER BY created_at ASC, id ASC
+                   LIMIT 1''',
+                (
+                    kind,
+                    identity['session'],
+                    identity['speaker'],
+                    identity['audience'],
+                    identity['message'],
+                    identity['bot'],
+                    identity['platform'],
+                    identity['persona'],
+                ),
+            ).fetchone()
+        timeline_id = (
+            existing['timeline_id']
+            if existing
+            else (str(adopted_row['id']) if adopted_row is not None else 'tl_' + key)
         )
+        preserved_observer_meta: dict = {}
+        if adopted_row is not None:
+            try:
+                raw_meta = json.loads(adopted_row['metadata'] or '{}')
+            except Exception:
+                raw_meta = {}
+            if isinstance(raw_meta, dict):
+                for keep_key in (
+                    'sender_name', 'participant_user_id', 'participant_user_name',
+                    'source', 'conversation_memory', 'reply_chain',
+                    'reply_chain_depth', 'reply_chain_message_ids', 'reply_chain_preview',
+                ):
+                    if keep_key in raw_meta and raw_meta[keep_key] not in ('', None):
+                        preserved_observer_meta[keep_key] = raw_meta[keep_key]
+        default_participant_id = (
+            identity['speaker']
+            if identity['scope'] == 'group' and identity['direction'] == 'incoming'
+            else (identity['audience'] if identity['scope'] == 'private' else '')
+        )
+        metadata = {
+            **preserved_observer_meta,
+            'platform': identity['platform'],
+            'owner_bot_id': identity['bot'],
+            'bot_id': identity['bot'],
+            'persona_id': identity['persona'],
+            'message_id': identity['message'],
+            'capture_profile': PROFILE,
+            'capture_truncated': False,
+            'source_key': key,
+            'capture_revision': payload['revision'],
+            'source_message_at': payload['source_message_at'],
+            'observed_at': payload['observed_at'],
+            'delivery_evidence': payload['evidence'],
+            'media': payload['media'],
+            'redaction': payload['redaction'],
+            'capture_processing': payload['processing'],
+        }
         if payload.get('speaker_name'):
             metadata['sender_name'] = payload['speaker_name']
         metadata.update(payload.get('reply_context', {}))
-        kind = 'user_message' if identity['direction'] == 'incoming' else 'bot_response'
+        merge_source_surface(
+            metadata,
+            identity['message'],
+            identity['platform'],
+            **(self._surface_rules() if callable(self._surface_rules) else {}),
+        )
+        if default_participant_id and not metadata.get('participant_user_id'):
+            metadata['participant_user_id'] = default_participant_id
         params = dict(
             source_id=timeline_id, event_type=kind, scope=identity['scope'], session_id=identity['session'],
             subject_id=identity['speaker'], object_id=identity['audience'], message_id=identity['message'], metadata=metadata,
@@ -344,8 +446,15 @@ class SourceCapture:
         when = payload['source_message_at'] or payload['observed_at']
         if existing:
             self.db.execute(
-                'UPDATE timeline SET content=?,metadata=?,occurred_at=?,summarized_at=? WHERE id=?',
-                (payload['body'], encoded(metadata), when, '', timeline_id),
+                'UPDATE timeline SET content=?,metadata=?,occurred_at=?,summarized_at=?,bot_id=? WHERE id=?',
+                (payload['body'], encoded(metadata), when, '', identity['bot'], timeline_id),
+            )
+        elif adopted_row is not None:
+            # Consolidate the observer row in-place instead of inserting a duplicate
+            # timeline row for the same platform + session + message.
+            self.db.execute(
+                'UPDATE timeline SET content=?,metadata=?,dedupe_key=?,occurred_at=?,bot_id=? WHERE id=?',
+                (payload['body'], encoded(metadata), 'cap:' + key, when, identity['bot'], timeline_id),
             )
         else:
             self.db.execute(
@@ -432,6 +541,7 @@ class SourceCapture:
         generation: str,
         authorize=lambda: True,
         expires=None,
+        media=None,
     ):
         """Prepare, stage, and commit an incoming source in one SQLite transaction."""
         prepared = self.prepare(
@@ -441,6 +551,7 @@ class SourceCapture:
             observed_at=observed_at,
             speaker_name=speaker_name,
             reply_context=reply_context,
+            media=media,
         )
         operation, key, ph = (prepared[k] for k in ('operation', 'source_key', 'payload_digest'))
         payload = prepared['payload']
@@ -536,6 +647,10 @@ class SourceCapture:
             self.db.execute("UPDATE capture_operations SET state='excluded',envelope='{}' WHERE operation=? AND state!='committed'",(operation,))
 
     def due(self, limit=8):
+        read_ctx = getattr(self.store, '_read_conn_sync', None)
+        if callable(read_ctx):
+            with read_ctx() as conn:
+                return [dict(r) for r in conn.execute("SELECT * FROM capture_operations WHERE state IN ('staged','uncertain','retry_due') AND due<=? ORDER BY due,operation LIMIT ?", (time.time(), min(limit, 32)))]
         with self.store._lock:
             return [dict(r) for r in self.db.execute("SELECT * FROM capture_operations WHERE state IN ('staged','uncertain','retry_due') AND due<=? ORDER BY due,operation LIMIT ?", (time.time(), min(limit,32)))]
 

@@ -5,8 +5,64 @@
    动作复用 /memory/update 与 /memory/delete。 */
 const API = "/api/plug/astrbot_plugin_memory_companion/page";
 const PAGE_ENDPOINT_PREFIX = "page";
+const PALETTE_KEYS = new Set([
+  "huangbaiyou", "tianpiao", "haitianxia", "yingying", "oubi", "qingming",
+  "zipu", "shanlan", "qielan", "tuihong", "congqing", "yuebai", "mocan", "gupiao",
+]);
+const THEME_META_COLORS = { dark: "#0f1218", light: "#f6f7fa" };
 
-const state = { items: [], bots: [], total: 0, query: "", sort: "weight", botId: "", selected: null, selectedScope: { platform: "", bot_id: "" }, loading: false };
+function currentSearch() {
+  return typeof location !== "undefined" && location && typeof location.search === "string"
+    ? location.search
+    : "";
+}
+
+function readUrlTheme() {
+  try {
+    const searchText = currentSearch();
+    if (!searchText || typeof URLSearchParams !== "function") return "";
+    const value = new URLSearchParams(searchText).get("theme");
+    return value === "light" || value === "dark" ? value : "";
+  } catch (_) {
+    return "";
+  }
+}
+
+function resolveInitialTheme() {
+  const fromUrl = readUrlTheme();
+  if (fromUrl) return fromUrl;
+  const root = typeof document !== "undefined" && document ? document.documentElement : null;
+  const preset = root && root.dataset ? root.dataset.theme : "";
+  if (preset === "light" || preset === "dark") return preset;
+  try {
+    if (typeof window !== "undefined" && window && typeof window.matchMedia === "function") {
+      if (window.matchMedia("(prefers-color-scheme: light)").matches) return "light";
+    }
+  } catch (_) {}
+  return "dark";
+}
+
+const state = {
+  items: [],
+  allItems: [],
+  allTotal: 0,
+  allBotId: "",
+  personIndex: null,
+  bots: [],
+  total: 0,
+  query: "",
+  sort: "weight",
+  botId: "",
+  selected: null,
+  selectedScope: { platform: "", bot_id: "" },
+  loading: false,
+  theme: resolveInitialTheme(),
+  palette: "",
+  hasHostTheme: Boolean(readUrlTheme()),
+  lastHostIsDark: null,
+  explicitTheme: "",
+  manualThemeToggled: false,
+};
 
 const el = (id) => document.getElementById(id);
 const grid = el("grid");
@@ -20,6 +76,173 @@ const botFilter = el("botFilter");
 const drawer = el("drawer");
 const drawerBody = el("drawerBody");
 const scrim = el("scrim");
+const themeToggle = el("themeToggle");
+const themeToggleLabel = el("themeToggleLabel");
+
+function pageHref(targetPath) {
+  const searchText = currentSearch();
+  if (!searchText) return targetPath;
+  const hashIndex = targetPath.indexOf("#");
+  const base = hashIndex >= 0 ? targetPath.slice(0, hashIndex) : targetPath;
+  const hash = hashIndex >= 0 ? targetPath.slice(hashIndex) : "";
+  if (base.includes("?")) return targetPath;
+  try {
+    if (typeof URLSearchParams === "function") {
+      const params = new URLSearchParams(searchText);
+      if (params.has("theme") && (state.theme === "light" || state.theme === "dark")) {
+        params.set("theme", state.theme);
+        const serialized = params.toString();
+        return `${base}${serialized ? `?${serialized}` : ""}${hash}`;
+      }
+    }
+  } catch (_) {}
+  return `${base}${searchText}${hash}`;
+}
+
+function consoleTargetHref(extraParams, options) {
+  const baseHref = pageHref("./legacy.html");
+  const extra = extraParams && typeof extraParams === "object" ? extraParams : {};
+  const opts = options && typeof options === "object" ? options : {};
+  const rawHash = String(opts.hash || "").trim().replace(/^#/, "");
+  const hashSuffix = rawHash ? `#${encodeURIComponent(rawHash)}` : "";
+  const keys = Object.keys(extra).filter((k) => extra[k] !== "" && extra[k] != null);
+  const hashIdx = baseHref.indexOf("#");
+  const withoutHash = hashIdx >= 0 ? baseHref.slice(0, hashIdx) : baseHref;
+  if (!keys.length) return `${withoutHash}${hashSuffix}`;
+  const qIdx = withoutHash.indexOf("?");
+  const base = qIdx >= 0 ? withoutHash.slice(0, qIdx) : withoutHash;
+  const existingSearch = qIdx >= 0 ? withoutHash.slice(qIdx) : "";
+  try {
+    if (typeof URLSearchParams === "function") {
+      const params = new URLSearchParams(existingSearch);
+      keys.forEach((k) => params.set(k, String(extra[k])));
+      const serialized = params.toString();
+      return `${base}${serialized ? `?${serialized}` : ""}${hashSuffix}`;
+    }
+  } catch (_) {}
+  const pairs = keys.map((k) => `${encodeURIComponent(k)}=${encodeURIComponent(String(extra[k]))}`);
+  return `${base}${existingSearch ? `${existingSearch}&` : "?"}${pairs.join("&")}${hashSuffix}`;
+}
+
+function syncConsoleLinks() {
+  if (typeof document === "undefined" || !document || typeof document.querySelectorAll !== "function") return;
+  const href = pageHref("./legacy.html");
+  document.querySelectorAll('a[data-console-link], a[href^="./legacy.html"]').forEach((link) => {
+    if (link && typeof link.setAttribute === "function") link.setAttribute("href", href);
+  });
+}
+
+function resolveThemeMetaColor(theme) {
+  const fallback = theme === "light" ? THEME_META_COLORS.light : THEME_META_COLORS.dark;
+  const root = typeof document !== "undefined" && document ? document.documentElement : null;
+  if (root && typeof window !== "undefined" && window && typeof window.getComputedStyle === "function") {
+    try {
+      const bg = String(window.getComputedStyle(root).getPropertyValue("--bg") || "").trim();
+      if (/^#[0-9a-f]{3,8}$/i.test(bg)) return bg;
+    } catch (_) {}
+  }
+  return fallback;
+}
+
+function syncThemeChrome(theme) {
+  const isLight = theme === "light";
+  const meta =
+    typeof document !== "undefined" && document && typeof document.querySelector === "function"
+      ? document.querySelector('meta[name="theme-color"]')
+      : null;
+  if (meta && typeof meta.setAttribute === "function") {
+    meta.setAttribute("content", resolveThemeMetaColor(theme));
+  }
+  if (themeToggle && typeof themeToggle.setAttribute === "function") {
+    themeToggle.setAttribute("aria-pressed", isLight ? "false" : "true");
+    themeToggle.setAttribute("title", isLight ? "当前浅色，点击切换为深色主题" : "当前深色，点击切换为浅色主题");
+  }
+  if (themeToggleLabel) {
+    themeToggleLabel.textContent = isLight ? "浅色" : "深色";
+  }
+  syncConsoleLinks();
+}
+
+function applyPalette(key) {
+  const value = String(key || "").trim().toLowerCase();
+  const root = typeof document !== "undefined" && document ? document.documentElement : null;
+  if (PALETTE_KEYS.has(value)) {
+    state.palette = value;
+    if (root && root.dataset) root.dataset.palette = value;
+    else if (root && typeof root.setAttribute === "function") root.setAttribute("data-palette", value);
+    syncThemeChrome(state.theme);
+    return value;
+  }
+  state.palette = "";
+  if (root && root.dataset) delete root.dataset.palette;
+  else if (root && typeof root.removeAttribute === "function") root.removeAttribute("data-palette");
+  syncThemeChrome(state.theme);
+  return "";
+}
+
+function applyTheme(theme, options) {
+  const opts = options && typeof options === "object" ? options : {};
+  const next = theme === "light" ? "light" : "dark";
+  state.theme = next;
+  const root = typeof document !== "undefined" && document ? document.documentElement : null;
+  if (root && root.dataset) root.dataset.theme = next;
+  else if (root && typeof root.setAttribute === "function") root.setAttribute("data-theme", next);
+  syncThemeChrome(next);
+  if (opts.persist === true) {
+    state.manualThemeToggled = true;
+    state.explicitTheme = next;
+    request("POST", "ui-preferences/save", null, { dark_mode: next === "dark" }).catch(() => {});
+  }
+}
+
+function handleBridgeContext(ctx) {
+  if (!ctx || typeof ctx !== "object" || typeof ctx.isDark !== "boolean") return;
+  const hostTheme = ctx.isDark ? "dark" : "light";
+  const prevHostIsDark = state.lastHostIsDark;
+  state.lastHostIsDark = ctx.isDark;
+  state.hasHostTheme = true;
+
+  // 宿主实时切换主题：立即跟随宿主当前深浅模式。
+  if (prevHostIsDark !== null && prevHostIsDark !== ctx.isDark) {
+    state.explicitTheme = "";
+    applyTheme(hostTheme, { persist: false });
+    return;
+  }
+
+  // 首次收到宿主上下文：若用户已手动切换或后端已有显式偏好，恢复该偏好。
+  if (state.manualThemeToggled || state.explicitTheme) {
+    applyTheme(state.explicitTheme || state.theme, { persist: false });
+    return;
+  }
+  applyTheme(hostTheme, { persist: false });
+}
+
+async function bindBridgeContext() {
+  const bridge = getBridge() || (await waitForBridge());
+  if (!bridge) return;
+  if (typeof bridge.onContext === "function") {
+    bridge.onContext(handleBridgeContext);
+  } else if (typeof bridge.getContext === "function") {
+    handleBridgeContext(bridge.getContext());
+  }
+}
+
+async function loadPreferences() {
+  try {
+    const prefs = await request("GET", "ui-preferences");
+    if (!prefs || typeof prefs !== "object") return;
+    if (typeof prefs.palette === "string") {
+      applyPalette(prefs.palette);
+    }
+    if (typeof prefs.dark_mode === "boolean" && prefs.dark_mode_saved !== false) {
+      const want = prefs.dark_mode ? "dark" : "light";
+      state.explicitTheme = want;
+      if (!state.manualThemeToggled) {
+        applyTheme(want, { persist: false });
+      }
+    }
+  } catch (_) {}
+}
 
 function esc(value) {
   return String(value == null ? "" : value).replace(/[&<>"]/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[ch]);
@@ -181,25 +404,114 @@ function personParams(extra) {
   return params;
 }
 
-async function load() {
+function getSearchEngine() {
+  return typeof window !== "undefined" && window && window.MemorySearchEngine ? window.MemorySearchEngine : null;
+}
+
+function ensurePeopleSearchIndex() {
+  const engine = getSearchEngine();
+  if (!engine || typeof engine.prepare !== "function") return null;
+  if (state.personIndex && state.personIndex.sourceRef === state.allItems) {
+    return state.personIndex.index;
+  }
+  const index = engine.prepare(state.allItems, {
+    getTitle: (it) => String((it && (it.display_name || it.user_id)) || ""),
+    getDesc: (it) => {
+      const tops = Array.isArray(it && it.top) ? it.top.map((t) => String((t && t.content) || "")).join(" ") : "";
+      return [it && it.relation_note ? String(it.relation_note) : "", tops].filter(Boolean).join(" ");
+    },
+    getKey: (it) => String((it && it.user_id) || ""),
+    getGroup: (it) => String((it && (it.relation_label || it.band_label)) || ""),
+    getAliases: (it) => {
+      const out = [];
+      if (it && it.address) out.push(String(it.address));
+      if (it && it.relation_label) out.push(String(it.relation_label));
+      if (it && it.relation_note) out.push(String(it.relation_note));
+      if (it && Array.isArray(it.aliases)) {
+        it.aliases.forEach((a) => { if (a) out.push(String(a)); });
+      }
+      if (it && it.user_id) out.push(String(it.user_id));
+      return out;
+    },
+    getPriority: (it) => Math.round((Number(it && it.weight) || 0) / 10),
+  });
+  state.personIndex = { sourceRef: state.allItems, index };
+  return index;
+}
+
+function searchPeopleLocally(query) {
+  const q = String(query || "").trim();
+  if (!q) return state.allItems.slice();
+  const engine = getSearchEngine();
+  const idx = ensurePeopleSearchIndex();
+  if (engine && idx && typeof engine.search === "function") {
+    return engine.search(idx, q, { limit: Math.max(120, state.allItems.length) }).map((h) => h.item);
+  }
+  const needle = q.toLowerCase();
+  return state.allItems.filter((it) => {
+    const hay = [
+      it.display_name,
+      it.address,
+      it.relation_label,
+      it.relation_note,
+      it.user_id,
+      ...(Array.isArray(it.aliases) ? it.aliases : []),
+    ]
+      .filter(Boolean)
+      .join(" ")
+      .toLowerCase();
+    return hay.includes(needle);
+  });
+}
+
+function canUseLocalPeopleSearch() {
+  return (
+    state.allBotId === state.botId &&
+    state.allItems.length > 0 &&
+    state.allTotal <= state.allItems.length &&
+    Boolean(getSearchEngine())
+  );
+}
+
+async function load(options) {
+  const silent = Boolean(options && options.silent);
   if (state.loading) return;
   state.loading = true;
-  loading.hidden = false;
-  empty.hidden = true;
-  grid.innerHTML = "";
+  if (!silent) {
+    loading.hidden = false;
+    empty.hidden = true;
+    grid.innerHTML = "";
+  }
   try {
-    const data = await request("GET", "people", personParams({ q: state.query, sort: state.sort, limit: 120 }));
-    state.items = Array.isArray(data.items) ? data.items : [];
-    state.total = Number(data.total || state.items.length);
+    const activeQuery = state.query;
+    const data = await request("GET", "people", personParams({ q: activeQuery, sort: state.sort, limit: 120 }));
+    let items = Array.isArray(data.items) ? data.items : [];
+    let total = Number(data.total || items.length);
     state.bots = Array.isArray(data.bots) ? data.bots : [];
+    if (!activeQuery) {
+      state.allItems = items.slice();
+      state.allTotal = total;
+      state.allBotId = state.botId;
+      state.personIndex = null;
+    } else if (!items.length && state.allBotId === state.botId && state.allItems.length > 0 && getSearchEngine()) {
+      const pinyinHits = searchPeopleLocally(activeQuery);
+      if (pinyinHits.length) {
+        items = pinyinHits;
+        total = pinyinHits.length;
+      }
+    }
+    state.items = items;
+    state.total = total;
     renderSummary();
     renderBotFilter();
     renderGrid();
   } catch (error) {
     loading.hidden = true;
-    subtitle.textContent = "没连上她…";
+    if (!silent || !state.items.length) {
+      subtitle.textContent = "没连上她…";
+      empty.hidden = false;
+    }
     toast(`翻记忆失败：${error.message || error}`);
-    empty.hidden = false;
   } finally {
     state.loading = false;
     loading.hidden = true;
@@ -249,14 +561,13 @@ function renderRecoveryStatus(status) {
     .filter((key) => safeInt(waitsMap[key]) > 0)
     .map((key) => `${esc(labels[key])} ${safeInt(waitsMap[key])} 批`)
     .join(" · ");
-  const searchSuffix = typeof location !== "undefined" && location && location.search ? location.search : "";
   node.hidden = false;
   node.innerHTML = `<summary>记忆整理：待处理 <b>${safeInt(status.pending_batches)}</b> 批</summary>
     <p>全局状态，包含所有机器人。最老等待 ${formatWaitDuration(status.oldest_wait_seconds)}。
     ${waits || "没有有效待处理批次"}。</p>
     <p>未分批原文 ${safeInt(originals.events)} 条，下一轮达到条件且身份有效 ${safeInt(originals.eligible_events)} 条。
     正式会话记忆 ${safeInt(progress.adopted_memories)} 条，待审候选 ${safeInt(progress.review_candidates)} 条，隔离批次 ${safeInt(progress.quarantined_batches)} 批。</p>
-    <p>查看状态不会调用模型或通过候选。<a href="./legacy.html${esc(searchSuffix)}">在完整控制台查看详细等待原因</a></p>`;
+    <p>查看状态不会调用模型或通过候选。<a data-console-link href="${esc(pageHref("./legacy.html"))}">在完整控制台查看详细等待原因</a></p>`;
 }
 
 function renderSummary() {
@@ -285,7 +596,7 @@ function renderGrid() {
     empty.hidden = false;
     empty.innerHTML = hasQuery
       ? "<h2>这个人她还没记住</h2><p>换个名字试试，或者清掉筛选。她只会记住真的聊过的人。</p>"
-      : `<h2>她还没记住谁</h2><p>等有人跟她多聊几次，人就会自己长出来。这里不用配置，她本来就在记。</p><p class="dim">想看她把每句话记成了什么？去 <a href="./legacy.html">完整控制台</a> 翻记忆库。</p>`;
+      : `<h2>她还没记住谁</h2><p>等有人跟她多聊几次，人就会自己长出来。这里不用配置，她本来就在记。</p><p class="dim">想看她把每句话记成了什么？去 <a data-console-link href="${esc(pageHref("./legacy.html"))}">完整控制台</a> 翻记忆库。</p>`;
     return;
   }
   empty.hidden = true;
@@ -317,25 +628,73 @@ function renderGrid() {
   });
 }
 
+let drawerRequestSeq = 0;
+
 function closeDrawer() {
+  drawerRequestSeq += 1;
   drawer.hidden = true;
   scrim.hidden = true;
   state.selected = null;
   state.selectedScope = { platform: "", bot_id: "" };
 }
 
-async function openPerson(userId, platform, botId) {
+async function openPerson(userId, platform, botId, options) {
+  const opts = options || {};
+  const nextPlatform = platform || "";
+  const nextBotId = botId || "";
+  const prevScope = state.selectedScope || {};
+  const sameOpenPerson =
+    !drawer.hidden &&
+    state.selected &&
+    String(state.selected.user_id || "") === String(userId || "") &&
+    (prevScope.platform || "") === nextPlatform &&
+    (prevScope.bot_id || "") === nextBotId;
+  const silent = Boolean(opts.silent) || sameOpenPerson;
+  const preserveScroll = Boolean(opts.preserveScroll || silent);
+  const prevScrollTop = preserveScroll ? (drawer.scrollTop || 0) : 0;
+  const activeEl = silent && typeof document !== "undefined" ? document.activeElement : null;
+  const prevActiveId =
+    activeEl && activeEl.id && typeof drawer.contains === "function" && drawer.contains(activeEl)
+      ? activeEl.id
+      : "";
+  const eraseInputEl = silent ? el("eraseConfirmInput") : null;
+  const prevEraseDraft = eraseInputEl ? (eraseInputEl.value || "") : "";
+
+  const reqSeq = drawerRequestSeq + 1;
+  drawerRequestSeq = reqSeq;
   drawer.hidden = false;
   scrim.hidden = false;
-  drawerBody.innerHTML = `<p class="loading">正在翻开她的记忆…</p>`;
+  if (!silent) {
+    drawerBody.innerHTML = `<p class="loading">正在翻开她的记忆…</p>`;
+    drawer.scrollTop = 0;
+  }
   // 记住这次是从哪个范围点开的：合并卡点开时是空的，表示「这个人」，
   // 后续改分量、擦除都该按人算，而不是按详情回填的某个平台。
-  state.selectedScope = { platform: platform || "", bot_id: botId || "" };
+  state.selectedScope = { platform: nextPlatform, bot_id: nextBotId };
   try {
-    const data = await request("GET", "person", { user_id: userId, platform: platform || "", bot_id: botId || "" });
+    const data = await request("GET", "person", { user_id: userId, platform: nextPlatform, bot_id: nextBotId });
+    if (reqSeq !== drawerRequestSeq || drawer.hidden) return;
     state.selected = data;
     renderDrawer(data);
+    if (silent && prevEraseDraft) {
+      const nextErase = el("eraseConfirmInput");
+      if (nextErase) nextErase.value = prevEraseDraft;
+    }
+    if (preserveScroll) {
+      drawer.scrollTop = prevScrollTop;
+    }
+    if (prevActiveId) {
+      const nextActive = el(prevActiveId);
+      if (nextActive && !nextActive.disabled && typeof nextActive.focus === "function") {
+        try { nextActive.focus({ preventScroll: true }); } catch (_) { nextActive.focus(); }
+      }
+    }
   } catch (error) {
+    if (reqSeq !== drawerRequestSeq || drawer.hidden) return;
+    if (silent) {
+      toast(`没刷新上：${error.message || error}`);
+      return;
+    }
     drawerBody.innerHTML = `<p class="loading">翻不开了：${esc(error.message || error)}</p>`;
   }
 }
@@ -420,6 +779,7 @@ function renderDrawer(data) {
   el("resetWeightBtn").addEventListener("click", resetWeight);
   el("erasePersonBtn").addEventListener("click", erasePerson);
   el("eraseConfirmInput").addEventListener("keydown", (event) => {
+    if (event && (event.isComposing || event.keyCode === 229)) return;
     if (event.key === "Enter") erasePerson();
   });
   drawerBody.querySelectorAll("[data-forget]").forEach((button) => {
@@ -437,17 +797,22 @@ async function savePerson() {
     platform: scope.platform,
     bot_id: scope.bot_id,
     weight,
-    address: el("addressInput").value.trim(),
-    label: el("relationInput").value.trim(),
-    note: el("noteInput").value.trim(),
     // 危险路由的确认口令：后端按 CONFIRM:<route> 校验。
     confirm: "CONFIRM:/person/weight",
   };
+  const profile = data.profile || {};
+  for (const [field, inputId] of [["address", "addressInput"], ["label", "relationInput"], ["note", "noteInput"]]) {
+    const value = el(inputId).value.trim();
+    if (value !== (profile[`relation_${field}`] || "")) payload[field] = value;
+  }
   try {
     await request("POST", "person/weight", null, payload);
     toast("记住了");
-    await load();
-    await openPerson(data.user_id, scope.platform, scope.bot_id);
+    if (state.query) { state.allItems = []; state.personIndex = null; }
+    await Promise.all([
+      load({ silent: true }),
+      openPerson(data.user_id, scope.platform, scope.bot_id, { silent: true, preserveScroll: true }),
+    ]);
   } catch (error) {
     toast(`没存上：${error.message || error}`);
   }
@@ -460,11 +825,30 @@ async function resetWeight() {
   try {
     await request("POST", "person/weight", null, { user_id: data.user_id, platform: scope.platform, bot_id: scope.bot_id, weight: null, confirm: "CONFIRM:/person/weight" });
     toast("分量交回给她自己算");
-    await load();
-    await openPerson(data.user_id, scope.platform, scope.bot_id);
+    if (state.query) { state.allItems = []; state.personIndex = null; }
+    await Promise.all([
+      load({ silent: true }),
+      openPerson(data.user_id, scope.platform, scope.bot_id, { silent: true, preserveScroll: true }),
+    ]);
   } catch (error) {
     toast(`没改成功：${error.message || error}`);
   }
+}
+
+function confirmPersonAction(title, message, confirmLabel, danger = false) {
+  const dialog = el("personConfirm");
+  if (dialog.open) return Promise.resolve(false);
+  el("personConfirmTitle").textContent = title;
+  el("personConfirmMessage").textContent = message;
+  const action = el("personConfirmAction");
+  action.textContent = confirmLabel;
+  action.className = danger ? "danger" : "primary";
+  dialog.returnValue = "";
+  dialog.showModal();
+  el("personConfirmCancel").focus();
+  return new Promise((resolve) => {
+    dialog.addEventListener("close", () => resolve(dialog.returnValue === "confirm"), { once: true });
+  });
 }
 
 async function erasePerson() {
@@ -481,12 +865,19 @@ async function erasePerson() {
   }
   const name = data.display_name || data.user_id;
   const scope = personScope();
+  const confirmed = await confirmPersonAction(
+    "擦掉这个人的一切",
+    `擦掉「${name}」后，分量、称呼和记得的事都无法恢复。`,
+    "擦掉",
+    true,
+  );
+  if (state.selected !== data) return;
   hint.hidden = false;
-  hint.textContent = "正在擦，别关面板…";
-  if (!window.confirm(`真的要把「${name}」从她的记忆里整个擦掉吗？分量、称呼和记得的事都会没，找不回来。`)) {
+  if (!confirmed) {
     hint.textContent = "好，那就先不擦。";
     return;
   }
+  hint.textContent = "正在擦，别关面板…";
   try {
     await request("POST", "person/erase", null, {
       user_id: data.user_id,
@@ -495,6 +886,8 @@ async function erasePerson() {
       confirm: `ERASE:${data.user_id}`,
     });
     toast(`已经把「${name}」擦掉了`);
+    state.allItems = [];
+    state.personIndex = null;
     closeDrawer();
     await load();
   } catch (error) {
@@ -505,33 +898,940 @@ async function erasePerson() {
 
 async function forgetMemory(memoryId) {
   if (!memoryId) return;
-  if (!window.confirm("让她以后不再主动想起这条？原文不会丢，还能在控制台翻回来。")) return;
   const data = state.selected;
+  const scope = personScope();
+  const confirmed = await confirmPersonAction(
+    "放轻记忆",
+    "她以后不会再主动想起这条，仍可在控制台查看原文。",
+    "放轻记忆",
+  );
+  if (!confirmed || state.selected !== data) return;
   try {
     await request("POST", "memory/update", null, { id: memoryId, durability: "short" });
     toast("这条放轻了");
-    const scope = personScope();
-    if (data) await openPerson(data.user_id, scope.platform, scope.bot_id);
+    if (data) await openPerson(data.user_id, scope.platform, scope.bot_id, { silent: true, preserveScroll: true });
   } catch (error) {
     toast(`没改成：${error.message || error}`);
   }
 }
 
 let searchTimer = null;
-search.addEventListener("input", () => {
+let searchComposing = false;
+function applyPeopleSearch() {
   state.query = search.value.trim();
+  if (!state.query && state.allBotId === state.botId && state.allItems.length > 0) {
+    state.items = state.allItems.slice();
+    state.total = state.allTotal;
+    renderSummary();
+    renderGrid();
+    return;
+  }
+  if (state.query && canUseLocalPeopleSearch()) {
+    const matched = searchPeopleLocally(state.query);
+    state.items = matched;
+    state.total = matched.length;
+    renderSummary();
+    renderGrid();
+    return;
+  }
+  load();
+}
+function schedulePeopleSearch() {
   clearTimeout(searchTimer);
-  searchTimer = setTimeout(load, 260);
+  const delay = canUseLocalPeopleSearch() ? 90 : 260;
+  searchTimer = setTimeout(applyPeopleSearch, delay);
+}
+search.addEventListener("compositionstart", () => {
+  searchComposing = true;
+  clearTimeout(searchTimer);
 });
-sortSelect.addEventListener("change", () => { state.sort = sortSelect.value; load(); });
-botFilter.addEventListener("change", () => { state.botId = botFilter.value; load(); });
+search.addEventListener("compositionend", () => {
+  searchComposing = false;
+  schedulePeopleSearch();
+});
+search.addEventListener("input", (event) => {
+  if (searchComposing || (event && event.isComposing)) return;
+  schedulePeopleSearch();
+});
+search.addEventListener("keydown", (event) => {
+  if (searchComposing || (event && (event.isComposing || event.keyCode === 229))) return;
+  if (event && event.key === "Enter") {
+    clearTimeout(searchTimer);
+    applyPeopleSearch();
+  }
+});
+
+/* ============================================================
+   全局配置与视图快搜（Ctrl+K / Cmd+K / / 快捷键 + 顶栏入口）
+   与 legacy.html 共用 search-engine.js 单一真相源（PANEL_MODULE_LABELS /
+   PANEL_FIELD_ALIASES / PANEL_NAV_ENTRIES / buildUnifiedSearchCatalog）
+   ============================================================ */
+const PEOPLE_QUICK_CHIPS = [
+  "性能调优",
+  "一键瘦身",
+  "向量存储精度",
+  "跨群衔接",
+  "拟人化记忆",
+  "记得这个人",
+  "配色主题",
+  "总结模型",
+  "待复核",
+  "旧版记忆迁移",
+];
+
+function getPeoplePerfParamAliases() {
+  const engine = getSearchEngine();
+  return (engine && engine.PANEL_PERF_PARAM_ALIASES) || {};
+}
+
+function getPeopleSharedPanelEntries() {
+  const engine = getSearchEngine();
+  if (engine && typeof engine.getPanelSearchEntries === "function") {
+    return engine.getPanelSearchEntries();
+  }
+  if (engine && Array.isArray(engine.PANEL_NAV_ENTRIES)) {
+    return engine.PANEL_NAV_ENTRIES.slice();
+  }
+  return [];
+}
+
+function getPeopleSearchRegistryVersion() {
+  const engine = getSearchEngine();
+  if (engine && typeof engine.getPanelSearchRegistryVersion === "function") {
+    return engine.getPanelSearchRegistryVersion();
+  }
+  return 0;
+}
+
+const configSearch = {
+  open: false,
+  query: "",
+  selectedIndex: 0,
+  loading: false,
+  error: "",
+  schema: null,
+  schemaRef: null,
+  peopleRef: null,
+  registryVersion: -1,
+  moduleCount: 0,
+  fieldCount: 0,
+  catalog: [],
+  index: null,
+  hits: [],
+  composing: false,
+  debounceTimer: 0,
+  renderPending: false,
+  closeTimer: 0,
+  lastPointerX: null,
+  lastPointerY: null,
+  lastKeyboardNavAt: 0,
+  lastFocus: null,
+  fetchPromise: null,
+};
+
+function isPeopleMacPlatform() {
+  try {
+    const p = (typeof navigator !== "undefined" && navigator && (navigator.platform || navigator.userAgent)) || "";
+    return /mac|iphone|ipad|ipod/i.test(p);
+  } catch (_) {
+    return false;
+  }
+}
+
+function peopleShortcutText() {
+  return isPeopleMacPlatform() ? "⌘ K" : "Ctrl K";
+}
+
+function isPeopleEditableTarget(target) {
+  if (!target || typeof target !== "object") return false;
+  const tag = String(target.tagName || "").toUpperCase();
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+  if (target.isContentEditable) return true;
+  return false;
+}
+
+function isPeopleImeEvent(event, composingFlag) {
+  return Boolean(composingFlag || (event && (event.isComposing || event.keyCode === 229)));
+}
+
+function prefersReducedMotionPeople() {
+  try {
+    return Boolean(typeof window !== "undefined" && window && typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+  } catch (_) {
+    return false;
+  }
+}
+
+function peopleModuleLabel(id, modSchema) {
+  const engine = getSearchEngine();
+  if (engine && typeof engine.resolvePanelModuleLabel === "function") {
+    return engine.resolvePanelModuleLabel(id, modSchema);
+  }
+  const labels = (engine && engine.PANEL_MODULE_LABELS) || {};
+  if (labels[id]) return labels[id];
+  const desc = String((modSchema && modSchema.description) || "").trim();
+  return desc || String(id || "");
+}
+
+function buildPeopleConfigCatalog(schemaData) {
+  const schema = (schemaData && schemaData.schema) || {};
+  const engine = getSearchEngine();
+  const personItems = [];
+  if (Array.isArray(state.allItems) && state.allItems.length) {
+    state.allItems.forEach((person) => {
+      const spansRows =
+        (Array.isArray(person.platforms) ? person.platforms.length : 0) > 1 ||
+        (Array.isArray(person.bot_ids) ? person.bot_ids.length : 0) > 1;
+      personItems.push({
+        kind: "person",
+        userId: person.user_id,
+        platform: spansRows ? "" : person.platform || "",
+        botId: spansRows ? "" : person.bot_id || "",
+        title: person.display_name || person.user_id,
+        group: "她记得的人",
+        desc: [person.address ? `叫她「${person.address}」` : "", person.relation_label || "", person.relation_note || ""].filter(Boolean).join(" · "),
+        key: `person.${person.user_id}`,
+        aliases: [person.address, person.relation_label, person.relation_note, person.user_id, ...(Array.isArray(person.aliases) ? person.aliases : [])].filter(Boolean),
+        priority: -6,
+      });
+    });
+  }
+
+  if (engine && typeof engine.buildUnifiedSearchCatalog === "function") {
+    const unified = engine.buildUnifiedSearchCatalog({
+      schema,
+      perfParamAliases: getPeoplePerfParamAliases(),
+      fieldPriority: ({ isPerf }) => (isPerf ? 16 : 6),
+      perfFieldGroup: () => "性能调优 · 高级微调",
+      sharedEntries: getPeopleSharedPanelEntries(),
+      extraItems: personItems,
+    });
+    return {
+      catalog: unified.catalog,
+      moduleCount: unified.moduleCount,
+      fieldCount: unified.fieldCount,
+    };
+  }
+
+  const moduleIds = Object.keys(schema);
+  const catalog = [];
+  let fieldCount = 0;
+  for (let m = 0; m < moduleIds.length; m += 1) {
+    const moduleId = moduleIds[m];
+    const modSchema = schema[moduleId] || {};
+    const modLabel = peopleModuleLabel(moduleId, modSchema);
+    const items = modSchema.items || {};
+    const fieldKeys = Object.keys(items);
+    catalog.push({
+      kind: "module",
+      moduleId,
+      moduleLabel: modLabel,
+      fieldKey: "",
+      title: modLabel,
+      group: "模块配置",
+      desc: `包含 ${fieldKeys.length} 个配置项`,
+      key: moduleId,
+      aliases: [moduleId, modSchema.description || ""].filter(Boolean),
+      fieldCount: fieldKeys.length,
+      priority: 22,
+    });
+    for (let f = 0; f < fieldKeys.length; f += 1) {
+      const fieldKey = fieldKeys[f];
+      const item = items[fieldKey] || {};
+      fieldCount += 1;
+      const fullKey = `${moduleId}.${fieldKey}`;
+      catalog.push({
+        kind: "field",
+        moduleId,
+        moduleLabel: modLabel,
+        fieldKey,
+        perfParamKey: "",
+        title: String(item.description || "").trim() || fieldKey,
+        group: modLabel,
+        desc: String(item.hint || "").trim(),
+        key: fullKey,
+        aliases: [moduleId, fieldKey, fullKey],
+        priority: 6,
+      });
+    }
+  }
+  const sharedEntries = getPeopleSharedPanelEntries();
+  for (let s = 0; s < sharedEntries.length; s += 1) {
+    const entry = sharedEntries[s];
+    if (!entry || !entry.title) continue;
+    catalog.push({
+      kind: entry.kind || "action",
+      href: entry.href || "",
+      viewId: entry.viewId || "",
+      focusTarget: entry.focusTarget || "",
+      queryParams: entry.queryParams ? Object.assign({}, entry.queryParams) : null,
+      moduleId: entry.moduleId || "",
+      moduleLabel: entry.group,
+      fieldKey: "",
+      title: entry.title,
+      group: entry.group,
+      desc: entry.desc || "",
+      key: entry.key || entry.viewId || entry.title,
+      aliases: Array.isArray(entry.aliases) ? entry.aliases.slice() : [],
+      priority: entry.priority != null ? entry.priority : entry.kind === "view" ? -4 : 10,
+    });
+  }
+  personItems.forEach((it) => catalog.push(it));
+  return { catalog, moduleCount: moduleIds.length, fieldCount };
+}
+
+function ensurePeopleConfigIndex() {
+  const schemaMarker = configSearch.schema && configSearch.schema.schema ? configSearch.schema : "__static_only__";
+  const peopleMarker = state.allItems;
+  const regVersion = getPeopleSearchRegistryVersion();
+  if (
+    configSearch.schemaRef === schemaMarker &&
+    configSearch.peopleRef === peopleMarker &&
+    configSearch.registryVersion === regVersion &&
+    configSearch.index
+  ) {
+    return configSearch.index;
+  }
+  const built = buildPeopleConfigCatalog(configSearch.schema || { schema: {} });
+  configSearch.schemaRef = schemaMarker;
+  configSearch.peopleRef = peopleMarker;
+  configSearch.registryVersion = regVersion;
+  configSearch.catalog = built.catalog;
+  configSearch.moduleCount = built.moduleCount;
+  configSearch.fieldCount = built.fieldCount;
+  const engine = getSearchEngine();
+  if (engine && typeof engine.prepare === "function") {
+    configSearch.index = engine.prepare(built.catalog, {
+      getTitle: (it) => it.title,
+      getDesc: (it) => it.desc,
+      getKey: (it) => it.key,
+      getGroup: (it) => it.group,
+      getAliases: (it) => it.aliases,
+      getPriority: (it) => it.priority,
+    });
+  } else {
+    configSearch.index = { fallback: true, items: built.catalog };
+  }
+  return configSearch.index;
+}
+
+function runPeopleConfigSearch(rawQuery) {
+  const query = String(rawQuery || "").trim();
+  const index = ensurePeopleConfigIndex();
+  if (!query || !index) return [];
+  const engine = getSearchEngine();
+  if (engine && typeof engine.search === "function" && !index.fallback) {
+    return engine.search(index, query, { limit: 36 });
+  }
+  const lower = query.toLowerCase();
+  return (index.items || [])
+    .filter((it) => [it.group, it.title, it.key, it.desc].concat(it.aliases || []).join(" ").toLowerCase().includes(lower))
+    .slice(0, 36)
+    .map((item) => ({ item, score: 100, matchKind: "exact", reason: "", matchedAlias: "", matchedTerms: [query] }));
+}
+
+function highlightPeopleSearchText(text, matchedTerms) {
+  const engine = getSearchEngine();
+  if (engine && typeof engine.highlight === "function") {
+    return engine.highlight(text, matchedTerms, { markClass: "cfg-search-mark" });
+  }
+  return esc(text);
+}
+
+async function ensurePeopleConfigSchemaLoaded() {
+  if (configSearch.schema && configSearch.schema.schema) return configSearch.schema;
+  if (!configSearch.fetchPromise) {
+    configSearch.loading = true;
+    configSearch.error = "";
+    renderPeopleConfigSearchResults();
+    configSearch.fetchPromise = request("GET", "config/schema")
+      .then((result) => {
+        configSearch.schema = result;
+        configSearch.error = "";
+        return result;
+      })
+      .catch((error) => {
+        configSearch.error = (error && error.message) || "配置索引加载失败";
+        return null;
+      })
+      .finally(() => {
+        configSearch.loading = false;
+        configSearch.fetchPromise = null;
+        if (configSearch.open) renderPeopleConfigSearchResults();
+      });
+  }
+  return configSearch.fetchPromise;
+}
+
+function schedulePeopleConfigRender(delayMs) {
+  clearTimeout(configSearch.debounceTimer);
+  configSearch.debounceTimer = 0;
+  configSearch.renderPending = true;
+  const ms = Number.isFinite(delayMs) ? Math.max(0, delayMs) : 90;
+  if (ms === 0) {
+    configSearch.renderPending = false;
+    renderPeopleConfigSearchResults();
+    return;
+  }
+  configSearch.debounceTimer = setTimeout(() => {
+    configSearch.debounceTimer = 0;
+    configSearch.renderPending = false;
+    if (configSearch.open) renderPeopleConfigSearchResults();
+  }, ms);
+}
+
+function flushPeopleConfigRender() {
+  if (!configSearch.renderPending && !configSearch.debounceTimer) return;
+  clearTimeout(configSearch.debounceTimer);
+  configSearch.debounceTimer = 0;
+  configSearch.renderPending = false;
+  renderPeopleConfigSearchResults();
+}
+
+function ensurePeopleConfigSearchModal() {
+  if (typeof document === "undefined" || !document || typeof document.createElement !== "function" || !document.body) {
+    return null;
+  }
+  let modal = el("peopleConfigSearchModal");
+  if (modal) return modal;
+  modal = document.createElement("div");
+  modal.id = "peopleConfigSearchModal";
+  modal.className = "cfg-search-overlay";
+  modal.hidden = true;
+  modal.innerHTML =
+    '<div class="cfg-search-dialog" role="dialog" aria-modal="true" aria-labelledby="peopleCfgSearchTitle">' +
+      '<div class="cfg-search-head">' +
+        '<span class="cfg-search-icon" aria-hidden="true">' +
+          '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">' +
+            '<circle cx="7.2" cy="7.2" r="4.5"/><path d="M10.6 10.6L14 14"/>' +
+          "</svg>" +
+        "</span>" +
+        '<input id="peopleConfigSearchInput" class="cfg-search-input" type="search" role="combobox" aria-autocomplete="list" aria-expanded="true" aria-controls="peopleConfigSearchBody" placeholder="搜索全部配置项、性能调优、面板视图或人物（如 向量精度 / xljd / 一键瘦身）" autocomplete="off" spellcheck="false" aria-label="全局配置与视图搜索" />' +
+        '<button type="button" class="cfg-search-clear" id="peopleConfigSearchClear" aria-label="清空搜索" hidden>×</button>' +
+        '<span class="cfg-search-count" id="peopleConfigSearchCount"></span>' +
+        '<button type="button" class="cfg-search-esc" id="peopleConfigSearchClose" aria-label="关闭搜索">Esc</button>' +
+      "</div>" +
+      '<span id="peopleCfgSearchTitle" class="sr-only">全局配置与视图搜索</span>' +
+      '<div class="cfg-search-body" id="peopleConfigSearchBody" role="listbox" aria-label="配置搜索结果"></div>' +
+      '<div class="cfg-search-foot">' +
+        '<span><kbd>↑</kbd><kbd>↓</kbd> 选择</span>' +
+        '<span><kbd>Enter</kbd> 直达控制台对应项</span>' +
+        '<span><kbd>Esc</kbd> 关闭</span>' +
+        '<span class="cfg-search-foot-right">支持同义词 · 拼音首字母 · 错字容错</span>' +
+      "</div>" +
+    "</div>";
+
+  modal.addEventListener("click", (event) => {
+    if (event.target === modal) {
+      closePeopleConfigSearch();
+      return;
+    }
+    const chip = event.target && typeof event.target.closest === "function" ? event.target.closest("[data-search-chip]") : null;
+    if (chip) {
+      const input = el("peopleConfigSearchInput");
+      if (input) {
+        input.value = chip.dataset.searchChip || "";
+        configSearch.query = input.value;
+        configSearch.selectedIndex = 0;
+        schedulePeopleConfigRender(0);
+        input.focus();
+      }
+      return;
+    }
+    const retry = event.target && typeof event.target.closest === "function" ? event.target.closest("[data-search-retry]") : null;
+    if (retry) {
+      ensurePeopleConfigSchemaLoaded();
+      return;
+    }
+    const row = event.target && typeof event.target.closest === "function" ? event.target.closest("[data-search-hit]") : null;
+    if (row) {
+      const idx = Number(row.dataset.searchHit);
+      if (Number.isFinite(idx) && configSearch.hits[idx]) {
+        activatePeopleConfigSearchHit(configSearch.hits[idx]);
+      }
+      return;
+    }
+    const modBtn = event.target && typeof event.target.closest === "function" ? event.target.closest("[data-search-module]") : null;
+    if (modBtn) {
+      activatePeopleConfigSearchHit({ item: { kind: "module", moduleId: modBtn.dataset.searchModule } });
+    }
+  });
+
+  modal.addEventListener("mousemove", (event) => {
+    const cx = Number(event.clientX);
+    const cy = Number(event.clientY);
+    if (Number.isFinite(cx) && Number.isFinite(cy) && cx === configSearch.lastPointerX && cy === configSearch.lastPointerY) {
+      return;
+    }
+    if (Number.isFinite(cx) && Number.isFinite(cy)) {
+      configSearch.lastPointerX = cx;
+      configSearch.lastPointerY = cy;
+    }
+    if (Date.now() - configSearch.lastKeyboardNavAt < 180) return;
+    const row = event.target && typeof event.target.closest === "function" ? event.target.closest("[data-search-hit]") : null;
+    if (!row) return;
+    const idx = Number(row.dataset.searchHit);
+    if (Number.isFinite(idx) && idx !== configSearch.selectedIndex) {
+      configSearch.selectedIndex = idx;
+      syncPeopleConfigSearchSelection(modal, false);
+    }
+  });
+
+  document.body.appendChild(modal);
+
+  const input = el("peopleConfigSearchInput");
+  const clearBtn = el("peopleConfigSearchClear");
+  const closeBtn = el("peopleConfigSearchClose");
+
+  if (input) {
+    input.addEventListener("compositionstart", () => {
+      configSearch.composing = true;
+      clearTimeout(configSearch.debounceTimer);
+      configSearch.debounceTimer = 0;
+    });
+    input.addEventListener("compositionend", () => {
+      configSearch.composing = false;
+      configSearch.query = input.value;
+      configSearch.selectedIndex = 0;
+      schedulePeopleConfigRender(0);
+    });
+    input.addEventListener("input", (event) => {
+      configSearch.query = input.value;
+      configSearch.selectedIndex = 0;
+      if (clearBtn) clearBtn.hidden = !input.value;
+      if (isPeopleImeEvent(event, configSearch.composing)) return;
+      schedulePeopleConfigRender(90);
+    });
+    input.addEventListener("keydown", (event) => {
+      if (isPeopleImeEvent(event, configSearch.composing)) return;
+      const key = String(event.key || "");
+      if (key === "ArrowDown") {
+        flushPeopleConfigRender();
+        if (!configSearch.hits.length) return;
+        event.preventDefault();
+        if (typeof event.stopPropagation === "function") event.stopPropagation();
+        configSearch.lastKeyboardNavAt = Date.now();
+        configSearch.selectedIndex = (configSearch.selectedIndex + 1) % configSearch.hits.length;
+        syncPeopleConfigSearchSelection(modal, true);
+      } else if (key === "ArrowUp") {
+        flushPeopleConfigRender();
+        if (!configSearch.hits.length) return;
+        event.preventDefault();
+        if (typeof event.stopPropagation === "function") event.stopPropagation();
+        configSearch.lastKeyboardNavAt = Date.now();
+        configSearch.selectedIndex = (configSearch.selectedIndex - 1 + configSearch.hits.length) % configSearch.hits.length;
+        syncPeopleConfigSearchSelection(modal, true);
+      } else if (key === "PageDown") {
+        flushPeopleConfigRender();
+        if (!configSearch.hits.length) return;
+        event.preventDefault();
+        if (typeof event.stopPropagation === "function") event.stopPropagation();
+        configSearch.lastKeyboardNavAt = Date.now();
+        configSearch.selectedIndex = Math.min(configSearch.hits.length - 1, configSearch.selectedIndex + 5);
+        syncPeopleConfigSearchSelection(modal, true);
+      } else if (key === "PageUp") {
+        flushPeopleConfigRender();
+        if (!configSearch.hits.length) return;
+        event.preventDefault();
+        if (typeof event.stopPropagation === "function") event.stopPropagation();
+        configSearch.lastKeyboardNavAt = Date.now();
+        configSearch.selectedIndex = Math.max(0, configSearch.selectedIndex - 5);
+        syncPeopleConfigSearchSelection(modal, true);
+      } else if (key === "Enter") {
+        flushPeopleConfigRender();
+        const hit = configSearch.hits[configSearch.selectedIndex];
+        if (hit) {
+          event.preventDefault();
+          if (typeof event.stopPropagation === "function") event.stopPropagation();
+          activatePeopleConfigSearchHit(hit);
+        }
+      } else if (key === "Escape") {
+        event.preventDefault();
+        if (typeof event.stopPropagation === "function") event.stopPropagation();
+        if (typeof event.stopImmediatePropagation === "function") event.stopImmediatePropagation();
+        closePeopleConfigSearch();
+      }
+    });
+  }
+  if (clearBtn) {
+    clearBtn.addEventListener("click", () => {
+      if (input) input.value = "";
+      configSearch.query = "";
+      configSearch.selectedIndex = 0;
+      schedulePeopleConfigRender(0);
+      if (input) input.focus();
+    });
+  }
+  if (closeBtn) {
+    closeBtn.addEventListener("click", () => closePeopleConfigSearch());
+  }
+  return modal;
+}
+
+function syncPeopleConfigSearchSelection(modal, shouldScroll) {
+  if (!modal || typeof modal.querySelectorAll !== "function") return;
+  const rows = modal.querySelectorAll("[data-search-hit]");
+  const input = el("peopleConfigSearchInput");
+  let activeId = "";
+  rows.forEach((row, idx) => {
+    const active = idx === configSearch.selectedIndex;
+    if (row.classList) row.classList.toggle("is-selected", active);
+    if (typeof row.setAttribute === "function") row.setAttribute("aria-selected", active ? "true" : "false");
+    if (active) {
+      activeId = row.id || `peopleCfgOpt-${idx}`;
+      if (shouldScroll && typeof row.scrollIntoView === "function") {
+        try { row.scrollIntoView({ block: "nearest" }); } catch (_) {}
+      }
+    }
+  });
+  if (input && typeof input.setAttribute === "function") {
+    if (activeId) input.setAttribute("aria-activedescendant", activeId);
+    else if (typeof input.removeAttribute === "function") input.removeAttribute("aria-activedescendant");
+  }
+}
+
+function renderPeopleConfigSearchResults() {
+  const modal = el("peopleConfigSearchModal");
+  if (!modal) return;
+  const body = el("peopleConfigSearchBody");
+  const countEl = el("peopleConfigSearchCount");
+  const clearBtn = el("peopleConfigSearchClear");
+  const input = el("peopleConfigSearchInput");
+  if (!body) return;
+  const query = String(configSearch.query || "").trim();
+  if (clearBtn) clearBtn.hidden = !configSearch.query;
+
+  ensurePeopleConfigIndex();
+  const hasSchema = Boolean(configSearch.schema && configSearch.schema.schema);
+  const statusBanner =
+    !hasSchema && configSearch.loading
+      ? '<div class="cfg-search-status-banner" role="status"><span>正在载入全部模块配置项… 快捷入口、面板视图与人物已可搜索</span></div>'
+      : !hasSchema && configSearch.error
+      ? `<div class="cfg-search-status-banner is-error" role="status"><span>模块配置暂未就绪（${esc(configSearch.error)}），仍可搜索快捷入口与视图</span><button type="button" class="cfg-search-retry" data-search-retry>重试</button></div>`
+      : "";
+
+  if (!query) {
+    configSearch.hits = [];
+    if (input && typeof input.removeAttribute === "function") input.removeAttribute("aria-activedescendant");
+    if (countEl) {
+      countEl.textContent = hasSchema
+        ? `${configSearch.moduleCount} 模块 · ${configSearch.fieldCount} 项`
+        : configSearch.loading
+        ? "快捷入口可用 · 索引中…"
+        : `快捷入口 · ${configSearch.catalog.length} 项`;
+    }
+    const chipsHtml = PEOPLE_QUICK_CHIPS
+      .map((label) => `<button type="button" class="cfg-search-chip" data-search-chip="${esc(label)}">${esc(label)}</button>`)
+      .join("");
+    const schema = (configSearch.schema && configSearch.schema.schema) || {};
+    const featuredIds = [
+      "retrieval_advanced",
+      "conversation_memory_advanced",
+      "memory_humanization",
+      "persona_memory",
+      "appearance",
+      "memory_summary",
+      "identity",
+      "livingmemory_migration",
+    ].filter((id) => Object.prototype.hasOwnProperty.call(schema, id));
+    const modGrid = featuredIds
+      .map((id) => {
+        const mod = schema[id] || {};
+        const count = Object.keys(mod.items || {}).length;
+        const sub = String(mod.hint || mod.description || "点击直达该模块配置").trim();
+        return `<button type="button" class="cfg-search-modcard" data-search-module="${esc(id)}"><b>${esc(peopleModuleLabel(id, mod))}</b><em>${count} 项</em><span>${esc(sub.length > 34 ? sub.slice(0, 34) + "…" : sub)}</span></button>`;
+      })
+      .join("");
+    body.innerHTML =
+      statusBanner +
+      '<div class="cfg-search-welcome">' +
+        '<div class="cfg-search-sec-label">快捷直达</div>' +
+        `<div class="cfg-search-chips">${chipsHtml}</div>` +
+        (modGrid ? `<div class="cfg-search-sec-label" style="margin-top:14px">常用配置模块</div><div class="cfg-search-modgrid">${modGrid}</div>` : "") +
+      "</div>";
+    return;
+  }
+
+  const hits = runPeopleConfigSearch(query);
+  configSearch.hits = hits;
+  if (configSearch.selectedIndex >= hits.length) configSearch.selectedIndex = 0;
+  if (countEl) countEl.textContent = `命中 ${hits.length} 项`;
+
+  if (!hits.length) {
+    if (input && typeof input.removeAttribute === "function") input.removeAttribute("aria-activedescendant");
+    const chipsHtml = PEOPLE_QUICK_CHIPS.slice(0, 5)
+      .map((label) => `<button type="button" class="cfg-search-chip" data-search-chip="${esc(label)}">${esc(label)}</button>`)
+      .join("");
+    body.innerHTML =
+      statusBanner +
+      '<div class="cfg-search-empty">' +
+        `<b>未找到与「${esc(query)}」匹配的设置或人物</b>` +
+        "<span>可以尝试中文简称、同义词（如 省内存 / 跨群 / 一键瘦身）、拼音首字母（如 xljd / nrh）或英文键名</span>" +
+        `<div class="cfg-search-chips" style="justify-content:center;margin-top:10px">${chipsHtml}</div>` +
+      "</div>";
+    return;
+  }
+
+  body.innerHTML =
+    statusBanner +
+    hits
+      .map((hit, idx) => {
+        const it = hit.item;
+        const selected = idx === configSearch.selectedIndex;
+        const tags = [];
+        if (hit.matchKind === "alias" && hit.reason) {
+          tags.push(`<span class="cfg-search-tag is-alias">${esc(hit.reason)}</span>`);
+        } else if (hit.matchKind === "pinyin") {
+          tags.push('<span class="cfg-search-tag is-pinyin">拼音</span>');
+        } else if (hit.matchKind === "fuzzy") {
+          tags.push('<span class="cfg-search-tag is-fuzzy">容错</span>');
+        }
+        if (it.perfParamKey) {
+          tags.push('<span class="cfg-search-tag is-perf">性能调优</span>');
+        } else if (it.kind === "person") {
+          tags.push('<span class="cfg-search-tag">人物</span>');
+        } else if (it.kind === "module") {
+          tags.push(`<span class="cfg-search-tag">模块 · ${esc(it.fieldCount)} 项</span>`);
+        } else if (it.kind === "page") {
+          tags.push('<span class="cfg-search-tag">页面</span>');
+        } else if (it.kind === "action") {
+          tags.push('<span class="cfg-search-tag">直达</span>');
+        } else if (it.kind === "view") {
+          tags.push('<span class="cfg-search-tag">视图</span>');
+        }
+        const crumb =
+          `<span class="cfg-search-mod">${highlightPeopleSearchText(it.kind === "field" ? it.moduleLabel : it.group, hit.matchedTerms)}</span>` +
+          '<span class="cfg-search-sep" aria-hidden="true">›</span>' +
+          `<strong class="cfg-search-title">${highlightPeopleSearchText(it.title, hit.matchedTerms)}</strong>`;
+        return (
+          `<button type="button" id="peopleCfgOpt-${idx}" class="cfg-search-item${selected ? " is-selected" : ""}" role="option" aria-selected="${selected ? "true" : "false"}" data-search-hit="${idx}">` +
+          `<div class="cfg-search-row-top"><div class="cfg-search-crumb">${crumb}</div>${tags.length ? `<div class="cfg-search-tags">${tags.join("")}</div>` : ""}</div>` +
+          (it.desc ? `<div class="cfg-search-desc">${highlightPeopleSearchText(it.desc, hit.matchedTerms)}</div>` : "") +
+          `<div class="cfg-search-key">${highlightPeopleSearchText(it.key, hit.matchedTerms)}</div>` +
+          "</button>"
+        );
+      })
+      .join("");
+
+  if (input && typeof input.setAttribute === "function") {
+    input.setAttribute("aria-activedescendant", `peopleCfgOpt-${configSearch.selectedIndex}`);
+  }
+}
+
+function openPeopleConfigSearch(initialQuery) {
+  const modal = ensurePeopleConfigSearchModal();
+  if (!modal) return;
+  clearTimeout(configSearch.closeTimer);
+  configSearch.closeTimer = 0;
+  clearTimeout(configSearch.debounceTimer);
+  configSearch.debounceTimer = 0;
+  configSearch.renderPending = false;
+  configSearch.composing = false;
+  configSearch.lastPointerX = null;
+  configSearch.lastPointerY = null;
+  configSearch.lastKeyboardNavAt = 0;
+  if (!configSearch.open && typeof document !== "undefined") {
+    configSearch.lastFocus = document.activeElement;
+  }
+  configSearch.open = true;
+  modal.hidden = false;
+  if (prefersReducedMotionPeople()) {
+    if (modal.classList) modal.classList.add("is-open");
+  } else {
+    void modal.offsetWidth;
+    if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(() => { if (configSearch.open && modal.classList) modal.classList.add("is-open"); });
+    } else if (modal.classList) {
+      modal.classList.add("is-open");
+    }
+  }
+  const input = el("peopleConfigSearchInput");
+  if (typeof initialQuery === "string") {
+    configSearch.query = initialQuery;
+    if (input) input.value = initialQuery;
+  } else if (input) {
+    input.value = configSearch.query;
+  }
+  if (input && typeof input.setAttribute === "function") input.setAttribute("aria-expanded", "true");
+  configSearch.selectedIndex = 0;
+  renderPeopleConfigSearchResults();
+  if (!configSearch.schema || !configSearch.schema.schema) {
+    ensurePeopleConfigSchemaLoaded();
+  }
+  if (input && typeof input.focus === "function") {
+    input.focus();
+    if (input.value && typeof input.select === "function") input.select();
+  }
+}
+
+function closePeopleConfigSearch(options) {
+  const modal = el("peopleConfigSearchModal");
+  if (!modal || !configSearch.open) return;
+  configSearch.open = false;
+  configSearch.composing = false;
+  clearTimeout(configSearch.debounceTimer);
+  configSearch.debounceTimer = 0;
+  configSearch.renderPending = false;
+  clearTimeout(configSearch.closeTimer);
+  configSearch.closeTimer = 0;
+  if (modal.classList) modal.classList.remove("is-open");
+  const input = el("peopleConfigSearchInput");
+  if (input && typeof input.setAttribute === "function") input.setAttribute("aria-expanded", "false");
+  if (prefersReducedMotionPeople() || (options && options.immediate)) {
+    modal.hidden = true;
+  } else {
+    configSearch.closeTimer = setTimeout(() => {
+      configSearch.closeTimer = 0;
+      if (!configSearch.open) modal.hidden = true;
+    }, 180);
+  }
+  if (!options || options.restoreFocus !== false) {
+    const prev = configSearch.lastFocus;
+    configSearch.lastFocus = null;
+    if (prev && typeof prev.focus === "function" && (typeof document.contains !== "function" || document.contains(prev))) {
+      try { prev.focus({ preventScroll: true }); } catch (_) { prev.focus(); }
+    }
+  } else {
+    configSearch.lastFocus = null;
+  }
+}
+
+function resolvePeopleConfigHitHref(item) {
+  if (!item || typeof item !== "object") return "";
+  if (item.perfParamKey) {
+    return consoleTargetHref({ view: "performance", focus: `param:${item.perfParamKey}` });
+  }
+  if (item.kind === "page" && item.href) {
+    return item.href === "./people.html" ? "" : pageHref(item.href);
+  }
+  if ((item.kind === "view" || item.kind === "action") && item.viewId) {
+    const params = { view: item.viewId };
+    if (typeof item.href === "string" && item.href.startsWith("./legacy.html") && item.href.includes("?")) {
+      try {
+        const noHash = item.href.split("#")[0];
+        const qPart = noHash.slice(noHash.indexOf("?") + 1);
+        if (qPart && typeof URLSearchParams === "function") {
+          const parsed = new URLSearchParams(qPart);
+          parsed.forEach((v, k) => {
+            if (k && k !== "theme" && k !== "asset_token" && v !== "") params[k] = v;
+          });
+        }
+      } catch (_) {}
+    }
+    if (item.queryParams && typeof item.queryParams === "object") {
+      Object.assign(params, item.queryParams);
+    }
+    if (item.moduleId && !params.module) params.module = item.moduleId;
+    if (item.focusTarget && !params.focus) params.focus = item.focusTarget;
+    return consoleTargetHref(params, { hash: item.viewId });
+  }
+  if (item.moduleId) {
+    return consoleTargetHref({ view: "config", module: item.moduleId, field: item.fieldKey || "" });
+  }
+  return "";
+}
+
+function activatePeopleConfigSearchHit(hit) {
+  const item = hit && hit.item;
+  if (!item) return;
+  closePeopleConfigSearch({ restoreFocus: false, immediate: true });
+  if (item.kind === "person" && item.userId) {
+    openPerson(item.userId, item.platform || "", item.botId || "");
+    return;
+  }
+  if (item.kind === "page" && item.href === "./people.html") {
+    if (!drawer.hidden) closeDrawer();
+    if (search && typeof search.focus === "function") {
+      try { search.focus({ preventScroll: true }); } catch (_) { search.focus(); }
+    }
+    return;
+  }
+  const href = resolvePeopleConfigHitHref(item);
+  if (!href) return;
+  if (typeof location !== "undefined" && location) {
+    if (typeof location.assign === "function") location.assign(href);
+    else location.href = href;
+  }
+}
+
+const configSearchBtn = el("configSearchBtn");
+const configSearchKbd = el("configSearchKbd");
+if (configSearchKbd) {
+  configSearchKbd.textContent = peopleShortcutText();
+}
+if (configSearchBtn && typeof configSearchBtn.addEventListener === "function") {
+  configSearchBtn.addEventListener("click", () => openPeopleConfigSearch());
+}
+
+sortSelect.addEventListener("change", () => { state.sort = sortSelect.value; state.allItems = []; state.personIndex = null; load(); });
+botFilter.addEventListener("change", () => { state.botId = botFilter.value; state.allItems = []; state.personIndex = null; load(); });
 el("refresh").addEventListener("click", () => {
+  state.allItems = [];
+  state.personIndex = null;
   load();
   loadRecoveryStatus();
 });
+if (themeToggle && typeof themeToggle.addEventListener === "function") {
+  themeToggle.addEventListener("click", () => {
+    applyTheme(state.theme === "dark" ? "light" : "dark", { persist: true });
+  });
+}
+document.addEventListener("click", (event) => {
+  const target = event && event.target && typeof event.target.closest === "function"
+    ? event.target.closest('a[data-console-link], a[href^="./legacy.html"]')
+    : null;
+  if (target && typeof target.setAttribute === "function") {
+    target.setAttribute("href", pageHref("./legacy.html"));
+  }
+});
 el("close").addEventListener("click", closeDrawer);
 scrim.addEventListener("click", closeDrawer);
-document.addEventListener("keydown", (event) => { if (event.key === "Escape") closeDrawer(); });
+document.addEventListener("keydown", (event) => {
+  const key = String((event && event.key) || "");
+  if ((event && (event.ctrlKey || event.metaKey)) && !event.altKey && key.toLowerCase() === "k") {
+    event.preventDefault();
+    if (typeof event.stopPropagation === "function") event.stopPropagation();
+    if (configSearch.open) {
+      const input = el("peopleConfigSearchInput");
+      if (input && typeof input.focus === "function") {
+        input.focus();
+        if (typeof input.select === "function") input.select();
+      }
+    } else {
+      openPeopleConfigSearch();
+    }
+    return;
+  }
+  if (key === "Escape" && configSearch.open) {
+    if (isPeopleImeEvent(event, configSearch.composing)) return;
+    event.preventDefault();
+    if (typeof event.stopPropagation === "function") event.stopPropagation();
+    if (typeof event.stopImmediatePropagation === "function") event.stopImmediatePropagation();
+    closePeopleConfigSearch();
+    return;
+  }
+  if (
+    key === "/" &&
+    !isPeopleImeEvent(event, false) &&
+    !event.ctrlKey &&
+    !event.metaKey &&
+    !event.altKey &&
+    !configSearch.open &&
+    drawer.hidden &&
+    !(el("personConfirm") && el("personConfirm").open) &&
+    !isPeopleEditableTarget(event.target)
+  ) {
+    event.preventDefault();
+    openPeopleConfigSearch();
+    return;
+  }
+  if (key === "Escape" && !isPeopleImeEvent(event, false) && !(el("personConfirm") && el("personConfirm").open)) {
+    closeDrawer();
+  }
+});
 
+applyTheme(state.theme, { persist: false });
+bindBridgeContext();
+loadPreferences();
 load();
 loadRecoveryStatus();

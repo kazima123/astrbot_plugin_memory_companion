@@ -89,6 +89,179 @@ class SummaryBatchRecoveryTests(unittest.IsolatedAsyncioTestCase):
         )
         return await self.service.store.get_summary_batch(batch_id)
 
+    async def test_new_summary_batch_persists_current_persona_id(self):
+        ctx = SessionContext(
+            session_id=self.ctx.session_id, scope='private', platform='qq',
+            user_id='u1', bot_id='b1', persona_id='persona-1',
+        )
+        event_id = await self.event(ctx=ctx)
+        provider = Provider([self.payload(event_id)])
+        self.use(provider)
+
+        self.assertTrue(await self.service.maybe_summarize_session(ctx))
+
+        batch = self.batches()[0]
+        self.assertEqual('persona-1', json.loads(batch['metadata'])['persona_id'])
+
+    async def test_recovery_quarantines_missing_persona_and_keeps_event_owned(self):
+        self.config['memory_summary'].update({
+            'recovery_startup_delay_seconds': 0,
+            'recovery_sessions_per_round': 1,
+        })
+        self.service._background_grace_seconds = 0
+        incomplete_identity = {
+            'platform': 'qq',
+            'owner_bot_id': 'b1',
+            'participant_user_id': 'u1',
+        }
+        batch = await self.persisted_batch(
+            scope='private',
+            session_id=self.ctx.session_id,
+            batch_metadata=incomplete_identity,
+            events=[{
+                'subject_id': 'u1',
+                'object_id': 'u1',
+                'metadata': incomplete_identity,
+            }],
+        )
+
+        self.service._ensure_summary_recovery_dispatcher()
+
+        async def wait_for_quarantine():
+            deadline = asyncio.get_running_loop().time() + 2
+            while asyncio.get_running_loop().time() < deadline:
+                current = await self.service.store.get_summary_batch(batch['id'])
+                if current['state'] == 'quarantined':
+                    return current
+                await asyncio.sleep(0.01)
+            self.fail('recovery dispatcher did not quarantine the identity-incomplete batch')
+
+        quarantined = await wait_for_quarantine()
+        self.assertTrue(quarantined['last_error'].startswith('recovery_identity_quarantined:persona_missing'))
+        event_ids = [row[0] for row in self.service.store._conn.execute(
+            'SELECT event_id FROM summary_batch_events WHERE batch_id=?', (batch['id'],)
+        )]
+        self.assertEqual(1, len(event_ids))
+        event = (await self.service.store.get_timeline_by_ids(event_ids))[event_ids[0]]
+        self.assertFalse(event['summarized_at'])
+
+    async def test_cron_identity_missing_is_deferred_instead_of_quarantined(self):
+        self.config['memory_summary'].update({
+            'recovery_startup_delay_seconds': 0,
+            'recovery_sessions_per_round': 1,
+            'recovery_identity_retry_seconds': 3600,
+        })
+        self.service._background_grace_seconds = 0
+        cron_identity = {
+            'platform': 'cron',
+            'bot_id': 'astrbot',
+            'owner_bot_id': 'astrbot',
+            'participant_user_id': 'u1',
+        }
+        batch = await self.persisted_batch(
+            scope='private',
+            session_id=self.ctx.session_id,
+            batch_metadata=cron_identity,
+            events=[{
+                'subject_id': 'u1',
+                'object_id': 'u1',
+                'metadata': cron_identity,
+            }],
+        )
+
+        self.service._ensure_summary_recovery_dispatcher()
+
+        async def wait_for_deferral():
+            deadline = asyncio.get_running_loop().time() + 2
+            while asyncio.get_running_loop().time() < deadline:
+                current = await self.service.store.get_summary_batch(batch['id'])
+                if (current['last_error'] or '').startswith('recovery_identity_skipped:'):
+                    return current
+                await asyncio.sleep(0.01)
+            self.fail('cron identity-incomplete batch was not deferred for verification')
+
+        deferred = await wait_for_deferral()
+        self.assertNotEqual('quarantined', deferred['state'])
+        self.assertTrue(deferred['last_error'].endswith('platform_missing'))
+        event_ids = [row[0] for row in self.service.store._conn.execute(
+            'SELECT event_id FROM summary_batch_events WHERE batch_id=?', (batch['id'],)
+        )]
+        self.assertEqual(1, len(event_ids))
+
+    async def test_cron_transport_does_not_mask_real_identity_conflict(self):
+        self.config['memory_summary'].update({
+            'recovery_startup_delay_seconds': 0,
+            'recovery_sessions_per_round': 1,
+        })
+        self.service._background_grace_seconds = 0
+        cron_identity = {
+            'platform': 'cron',
+            'bot_id': 'astrbot',
+            'owner_bot_id': 'astrbot',
+            'persona_id': 'persona-a',
+            'participant_user_id': 'u1',
+        }
+        batch = await self.persisted_batch(
+            scope='private',
+            session_id=self.ctx.session_id,
+            batch_metadata=cron_identity,
+            events=[{
+                'subject_id': 'u1',
+                'object_id': 'b1',
+                'metadata': {
+                    'platform': 'qq',
+                    'bot_id': 'b1',
+                    'persona_id': 'persona-b',
+                    'user_id': 'u1',
+                },
+            }],
+        )
+
+        self.service._ensure_summary_recovery_dispatcher()
+
+        async def wait_for_quarantine():
+            deadline = asyncio.get_running_loop().time() + 2
+            while asyncio.get_running_loop().time() < deadline:
+                current = await self.service.store.get_summary_batch(batch['id'])
+                if current['state'] == 'quarantined':
+                    return current
+                await asyncio.sleep(0.01)
+            self.fail('real identity conflict was not quarantined')
+
+        quarantined = await wait_for_quarantine()
+        self.assertTrue(quarantined['last_error'].startswith('recovery_identity_quarantined:'))
+        self.assertIn('conflict', quarantined['last_error'])
+
+    def test_cron_recovery_requires_platform_and_bot_from_same_source(self):
+        session_id = "qq:FriendMessage:u1"
+        scope = "private"
+        event = {
+            "session_id": session_id, "scope": scope, "event_type": "user_message",
+            "subject_id": "u1", "object_id": "u1",
+        }
+        batch_metadata = {"platform": "cron", "bot_id": "astrbot", "persona_id": "p1", "user_id": "u1"}
+        events = [
+            {**event, "metadata": {"platform": "qq"}},
+            {**event, "metadata": {"bot_id": "b1"}},
+        ]
+        context, reason = self.service._summary_context_from_sources(
+            session_id, scope, batch_metadata, events,
+        )
+        self.assertIsNone(context)
+        self.assertEqual("cron_target_identity_missing", reason)
+
+    def test_identity_retry_delay_and_cron_detection_are_bounded(self):
+        self.config['memory_summary']['recovery_identity_retry_seconds'] = 30
+        self.assertEqual(60, self.service._summary_identity_retry_delay_seconds(60))
+        self.config['memory_summary']['recovery_identity_retry_seconds'] = 10 ** 9
+        self.assertEqual(7 * 86400, self.service._summary_identity_retry_delay_seconds(5))
+        self.assertTrue(self.service._summary_sources_look_like_cron([
+            {'platform': 'cron', 'bot_id': 'astrbot', 'owner_bot_id': 'astrbot'},
+        ]))
+        self.assertFalse(self.service._summary_sources_look_like_cron([
+            {'platform': 'qq', 'bot_id': 'b1'},
+        ]))
+
     async def test_one_bad_batch_does_not_block_new_messages_or_get_retried(self):
         old = await self.event()
         bad = Provider(['bad json', 'bad json', 'bad json'])
@@ -182,7 +355,10 @@ class SummaryBatchRecoveryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_retries_and_fallbacks_share_persistent_batch_budget(self):
         await self.event()
-        p1, p2 = Provider([TimeoutError('timeout')] * 5), Provider([TimeoutError('timeout')] * 5)
+        p1, p2 = (
+            Provider([RuntimeError('400 Invalid request parameter')] * 5),
+            Provider([RuntimeError('400 Invalid request parameter')] * 5),
+        )
         self.use(p1, p2)
         for _ in range(5):
             await self.service.maybe_summarize_session(self.ctx)

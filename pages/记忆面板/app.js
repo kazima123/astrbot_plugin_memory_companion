@@ -54,6 +54,21 @@ function fmtInt(value) {
   return Math.round(parsed).toLocaleString("zh-CN");
 }
 
+function fmtBytes(bytes) {
+  const value = Number(bytes);
+  if (!Number.isFinite(value) || value < 0) return "-";
+  if (value === 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let idx = 0;
+  let current = value;
+  while (current >= 1024 && idx < units.length - 1) {
+    current /= 1024;
+    idx += 1;
+  }
+  const digits = idx === 0 ? 0 : current >= 100 ? 0 : current >= 10 ? 1 : 2;
+  return num(current, digits) + " " + units[idx];
+}
+
 function fmtTime(value) {
   const text = compact(value);
   if (!text) return "-";
@@ -127,6 +142,7 @@ const ICON_PATHS = {
   clock: '<circle cx="8" cy="8" r="5.6"/><path d="M8 4.8V8l2.4 1.5"/>',
   tag: '<path d="M8.6 2.6H13v4.4l-6 6-4.4-4.4z"/><circle cx="10.4" cy="5.2" r="0.9"/>',
   db: '<ellipse cx="8" cy="4.2" rx="5" ry="2"/><path d="M3 4.2v7.6c0 1.1 2.2 2 5 2s5-.9 5-2V4.2"/><path d="M3 8c0 1.1 2.2 2 5 2s5-.9 5-2"/>',
+  search: '<circle cx="7.2" cy="7.2" r="4.5"/><path d="M10.6 10.6L14 14"/>',
 };
 
 function icon(name, cls) {
@@ -460,6 +476,7 @@ function companionStatus(capsPayload, personalPayload) {
     pluginName: compact(personal.plugin_name) || (installed ? compact(caps.companion_plugin_name) : ""),
     dailyPlanEnabled: installed && linked && personal.daily_plan_enabled === true,
     detailEnabled: installed && linked && personal.detail_enabled === true,
+    roleStateManaged: installed && linked && personal.role_state_managed === true,
     reason: !installed
       ? "未安装陪伴插件 astrbot_plugin_private_companion"
       : compact(personal.reason) || bridgeReasonText(personal.bridge_reason) || (linked ? "" : "陪伴插件已安装，桥接尚未就绪"),
@@ -484,13 +501,26 @@ const state = {
   companion: null,
   acl: null,
   assemblyViewer: null,
+  lastHostIsDark: null,
+  explicitTheme: "",
+  manualThemeToggled: false,
 };
 
 /* ------------------------------------------------------------
    提示 / 忙碌 / 抽屉
    ------------------------------------------------------------ */
 let toastTimer = 0;
+let scrimTimer = 0;
+let drawerLastFocus = null;
 let assemblyViewerTicket = 0;
+
+function prefersReducedMotion() {
+  try {
+    return Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+  } catch (error) {
+    return false;
+  }
+}
 
 function toast(message, tone) {
   const node = $("#toast");
@@ -530,22 +560,69 @@ function setBusyText(text) {
 }
 
 function openDrawer(title, eyebrow, html) {
+  const drawer = $("#drawer");
+  const scrim = $("#scrim");
+  if (drawer && !drawer.classList.contains("is-open")) {
+    drawerLastFocus = document.activeElement;
+  }
   $("#drawerEyebrow").textContent = eyebrow || "记忆";
   $("#drawerTitle").textContent = title || "未选择";
   $("#drawerBody").innerHTML = html;
-  $("#drawer").classList.add("is-open");
-  $("#drawer").setAttribute("aria-hidden", "false");
-  $("#scrim").hidden = false;
+  window.clearTimeout(scrimTimer);
+  scrimTimer = 0;
+  if (scrim) {
+    scrim.hidden = false;
+    if (prefersReducedMotion()) {
+      scrim.classList.add("is-open");
+    } else {
+      void scrim.offsetWidth;
+      requestAnimationFrame(() => {
+        if (drawer && drawer.classList.contains("is-open")) scrim.classList.add("is-open");
+      });
+    }
+  }
+  if (drawer) {
+    drawer.inert = false;
+    drawer.classList.add("is-open");
+    drawer.setAttribute("aria-hidden", "false");
+  }
 }
 
 function closeDrawer() {
-  $("#drawer").classList.remove("is-open");
-  $("#drawer").setAttribute("aria-hidden", "true");
-  $("#scrim").hidden = true;
+  const drawer = $("#drawer");
+  const scrim = $("#scrim");
+  if (drawer) {
+    const active = document.activeElement;
+    if (active && typeof drawer.contains === "function" && drawer.contains(active) && typeof active.blur === "function") {
+      active.blur();
+    }
+    drawer.classList.remove("is-open");
+    drawer.setAttribute("aria-hidden", "true");
+    drawer.inert = true;
+  }
+  if (scrim) {
+    window.clearTimeout(scrimTimer);
+    scrimTimer = 0;
+    scrim.classList.remove("is-open");
+    if (prefersReducedMotion()) {
+      scrim.hidden = true;
+    } else {
+      scrimTimer = window.setTimeout(() => {
+        scrimTimer = 0;
+        if (!drawer || !drawer.classList.contains("is-open")) scrim.hidden = true;
+      }, 240);
+    }
+  }
+  const prev = drawerLastFocus;
+  drawerLastFocus = null;
+  if (prev && typeof prev.focus === "function" && document.contains(prev)) {
+    try { prev.focus({ preventScroll: true }); } catch (error) { /* 忽略 */ }
+  }
 }
 
 function showInlineConfirmation(title, message, confirmLabel) {
   return new Promise((resolve) => {
+    const prevFocus = document.activeElement;
     const overlay = document.createElement("div");
     overlay.className = "inline-confirm-overlay";
     overlay.innerHTML =
@@ -554,15 +631,45 @@ function showInlineConfirmation(title, message, confirmLabel) {
       '<p>' + esc(message || "确认继续此操作？") + "</p>" +
       '<div class="inline-confirm-actions"><button type="button" data-confirm-cancel>取消</button><button type="button" class="is-danger" data-confirm-ok>' +
       esc(confirmLabel || "继续") + "</button></div></section>";
+    let settled = false;
+    const onKeyDown = (event) => {
+      if (event && (event.isComposing || event.keyCode === 229)) return;
+      if (event.key === "Escape") {
+        event.preventDefault();
+        if (typeof event.stopPropagation === "function") event.stopPropagation();
+        if (typeof event.stopImmediatePropagation === "function") event.stopImmediatePropagation();
+        finish(false);
+      }
+    };
     const finish = (value) => {
-      overlay.remove();
+      if (settled) return;
+      settled = true;
+      document.removeEventListener("keydown", onKeyDown);
+      overlay.classList.remove("is-open");
+      if (prefersReducedMotion()) {
+        overlay.remove();
+      } else {
+        window.setTimeout(() => overlay.remove(), 180);
+      }
+      if (prevFocus && typeof prevFocus.focus === "function" && document.contains(prevFocus)) {
+        try { prevFocus.focus({ preventScroll: true }); } catch (error) { /* 忽略 */ }
+      }
       resolve(value);
     };
     overlay.addEventListener("click", (event) => {
       if (event.target === overlay || event.target.closest("[data-confirm-cancel]")) finish(false);
       if (event.target.closest("[data-confirm-ok]")) finish(true);
     });
+    document.addEventListener("keydown", onKeyDown);
     document.body.appendChild(overlay);
+    if (prefersReducedMotion()) {
+      overlay.classList.add("is-open");
+    } else {
+      void overlay.offsetWidth;
+      requestAnimationFrame(() => {
+        if (!settled) overlay.classList.add("is-open");
+      });
+    }
     const ok = $("[data-confirm-ok]", overlay);
     if (ok) ok.focus();
   });
@@ -604,11 +711,51 @@ async function syncPalette() {
   } catch (error) { /* 忽略存储禁用 */ }
 }
 
+function currentPageSearch() {
+  if (typeof location !== "undefined" && location && typeof location.search === "string") {
+    return location.search;
+  }
+  if (typeof window !== "undefined" && window && window.location && typeof window.location.search === "string") {
+    return window.location.search;
+  }
+  return "";
+}
+
+function peopleHref() {
+  const search = currentPageSearch();
+  if (!search) return "./people.html";
+  try {
+    if (typeof URLSearchParams === "function") {
+      const params = new URLSearchParams(search);
+      ["view", "module", "field", "focus"].forEach((k) => params.delete(k));
+      if (params.has("theme") && (state.theme === "light" || state.theme === "dark")) {
+        params.set("theme", state.theme);
+      }
+      const serialized = params.toString();
+      return "./people.html" + (serialized ? "?" + serialized : "");
+    }
+  } catch (error) { /* 忽略非法查询串 */ }
+  return "./people.html" + search;
+}
+
+function syncPeopleLinks() {
+  if (typeof document === "undefined" || !document || typeof document.querySelectorAll !== "function") return;
+  const href = peopleHref();
+  $$('a[data-people-link], a[href^="./people.html"]').forEach((link) => {
+    if (link && typeof link.setAttribute === "function") link.setAttribute("href", href);
+  });
+}
+
 function applyTheme(theme, options = {}) {
   state.theme = theme === "light" ? "light" : "dark";
   document.documentElement.dataset.theme = state.theme;
   const label = $("#themeToggleLabel");
   if (label) label.textContent = state.theme === "dark" ? "深色" : "浅色";
+  const meta = typeof document.querySelector === "function" ? $('meta[name="theme-color"]') : null;
+  if (meta && typeof meta.setAttribute === "function") {
+    meta.setAttribute("content", state.theme === "light" ? "#f6f7fa" : "#0b0d12");
+  }
+  syncPeopleLinks();
   try {
     window.localStorage.setItem(THEME_KEY, state.theme);
   } catch (error) {
@@ -617,7 +764,38 @@ function applyTheme(theme, options = {}) {
   window.dispatchEvent(new CustomEvent("mc:theme", { detail: state.theme }));
   // 2.6.6：localStorage 在部分 WebView 里会被清掉，主题再落一份到插件数据目录
   if (options.persist !== false) {
+    state.manualThemeToggled = true;
+    state.explicitTheme = state.theme;
     apiPost("/ui-preferences/save", { dark_mode: state.theme === "dark" }).catch(() => {});
+  }
+}
+
+function handleBridgeContext(ctx) {
+  if (!ctx || typeof ctx !== "object" || typeof ctx.isDark !== "boolean") return;
+  const hostTheme = ctx.isDark ? "dark" : "light";
+  const prevHostIsDark = state.lastHostIsDark;
+  state.lastHostIsDark = ctx.isDark;
+  if (prevHostIsDark !== null && prevHostIsDark !== ctx.isDark) {
+    state.explicitTheme = "";
+    applyTheme(hostTheme, { persist: false });
+    return;
+  }
+  if (state.manualThemeToggled || state.explicitTheme) {
+    applyTheme(state.explicitTheme || state.theme, { persist: false });
+    return;
+  }
+  if (hostTheme !== state.theme) {
+    applyTheme(hostTheme, { persist: false });
+  }
+}
+
+async function bindBridgeContext() {
+  const bridge = getBridge() || (await waitForBridge());
+  if (!bridge) return;
+  if (typeof bridge.onContext === "function") {
+    bridge.onContext(handleBridgeContext);
+  } else if (typeof bridge.getContext === "function") {
+    handleBridgeContext(bridge.getContext());
   }
 }
 
@@ -654,7 +832,7 @@ const NAV = [
     id: "settings",
     label: "设置",
     icon: "sliders",
-    views: ["config", "acl"],
+    views: ["config", "performance", "acl"],
   },
 ];
 
@@ -676,7 +854,15 @@ function findGroupOf(viewId) {
    ------------------------------------------------------------ */
 function renderRail() {
   const host = $("#railNav");
-  host.innerHTML = NAV.map((group) => {
+  if (!host) return;
+  const peopleEntry =
+    '<div class="nav-people-wrap">' +
+    '<a class="nav-item nav-people" id="railPeopleLink" data-people-link href="' + esc(peopleHref()) + '" title="返回「她记得的人」人物面板">' +
+    icon("heart") +
+    '<span class="nav-label">她记得的人</span>' +
+    '<span class="nav-ext" aria-hidden="true">↗</span>' +
+    "</a></div>";
+  host.innerHTML = peopleEntry + NAV.map((group) => {
     const isOpen = group.id === state.group;
     const groupIcon = icon(group.icon);
     const subs = group.views
@@ -727,6 +913,18 @@ async function go(viewId, options) {
   const view = VIEWS[viewId];
   if (!view || view.hidden) return;
   const opts = options || {};
+  const host = $("#content");
+  const isSameView = state.view === viewId;
+  const hasMountedChild = Boolean(host && (host.firstElementChild || (host.children && host.children.length > 0)));
+  const canInPlace = Boolean(opts.inPlace) && isSameView && hasMountedChild;
+  const prevScrollTop = canInPlace ? (host.scrollTop || 0) : 0;
+  const prevWinScrollY = canInPlace && typeof window !== "undefined" ? (window.scrollY || 0) : 0;
+  const activeEl = canInPlace && typeof document !== "undefined" ? document.activeElement : null;
+  const prevActiveId =
+    activeEl && activeEl.id && host && typeof host.contains === "function" && host.contains(activeEl)
+      ? activeEl.id
+      : "";
+
   state.view = viewId;
   state.group = findGroupOf(viewId);
   try {
@@ -744,19 +942,39 @@ async function go(viewId, options) {
 
   const token = renderToken + 1;
   renderToken = token;
-  const host = $("#content");
-  host.innerHTML = '<div class="skeleton" style="height:220px;border-radius:13px"></div>';
+  if (!canInPlace) {
+    host.innerHTML = '<div class="skeleton" style="height:220px;border-radius:13px"></div>';
+  }
 
   try {
     const payload = await view.load(opts);
     if (token !== renderToken) return;
     host.innerHTML = "";
     const node = document.createElement("div");
+    if (canInPlace && node.classList && typeof node.classList.add === "function") {
+      node.classList.add("is-inplace-refresh");
+    }
     node.innerHTML = view.render(payload, opts);
     host.appendChild(node);
     if (typeof view.mount === "function") view.mount(node, payload, opts);
+    if (canInPlace) {
+      host.scrollTop = prevScrollTop;
+      if (prevWinScrollY && typeof window !== "undefined" && typeof window.scrollTo === "function") {
+        window.scrollTo(0, prevWinScrollY);
+      }
+      if (prevActiveId) {
+        const nextActive = $("#" + prevActiveId.replace(/[^a-zA-Z0-9_-]/g, "\\$&"), node);
+        if (nextActive && !nextActive.disabled && typeof nextActive.focus === "function") {
+          try { nextActive.focus({ preventScroll: true }); } catch (err) { nextActive.focus(); }
+        }
+      }
+    }
   } catch (error) {
     if (token !== renderToken) return;
+    if (canInPlace) {
+      toast("刷新视图失败：" + (error.message || "未知错误"), "error");
+      return;
+    }
     host.innerHTML =
       '<div class="empty"><b>这个视图没能加载出来</b><span>' + esc(error.message || "未知错误") + "</span></div>";
   }
@@ -1381,7 +1599,14 @@ defineView("overview", {
       kpi("已处理，无新增记忆", recoveryProgress ? fmtInt(recoveryProgress.no_memory_batches) : "—", "原文保留，不重复总结", "private", "processed", "box"),
     ].join("");
 
-    const entries = [
+    const peopleEntry =
+      '<a class="row" data-people-link href="' + esc(peopleHref()) + '">' +
+      icon("heart", "scope-icon") +
+      '<div class="row-main"><div class="row-title">她记得的人</div>' +
+      '<div class="row-sub">按人查看分量、称呼与她记得的事</div></div>' +
+      '<div class="row-meta"><span class="badge">前往 ↗</span></div></a>';
+
+    const entries = peopleEntry + [
       ["navigate", "记忆导航", "按私聊 / 群聊 / 个人等范围进入", "scope"],
       ["inspect", "记忆检视", "逐条查看并修正记忆参数", "db"],
       ["microscope", "记忆显微镜", "模拟一次真实召回", "scope"],
@@ -1433,7 +1658,13 @@ defineView("overview", {
       !personalStatus.installed
         ? "装上陪伴插件后可用"
         : personalStatus.available
-          ? (personalStatus.dailyPlanEnabled ? "日程已启用" : "日程未启用") + " · " + (personalStatus.detailEnabled ? "细化已启用" : "细化未启用")
+          ? (personalStatus.dailyPlanEnabled ? "日程已启用" : "日程未启用") +
+            " · " +
+            (personalStatus.detailEnabled
+              ? "细化已启用"
+              : personalStatus.roleStateManaged
+                ? "V2 角色状态接管"
+                : "细化未启用")
           : personalStatus.reason || "不可用",
     ]);
     const injectionLogCount = Number(stats.injection_logs) || 0;
@@ -1581,7 +1812,7 @@ defineView("overview", {
             "联动状态",
             "陪伴插件与外部接口",
             '<div class="row-list" style="gap:6px">' +
-              bridges.map((item) => '<div class="link-item ' + item[0] + '"><span class="link-dot"></span><b>' + esc(item[1]) + "</b><span>" + esc(item[2]) + "</span></div>").join("") +
+              bridges.map((item) => renderLinkItem(item[0], item[1], item[2])).join("") +
               "</div>" + linkageNote
           ) +
         "</div>" +
@@ -1648,7 +1879,16 @@ defineView("overview", {
       });
       if (resultCount) resultCount.textContent = visible + " RECORDS";
     };
-    search?.addEventListener("input", applySearch);
+    let terminalSearchComposing = false;
+    search?.addEventListener("compositionstart", () => { terminalSearchComposing = true; });
+    search?.addEventListener("compositionend", () => {
+      terminalSearchComposing = false;
+      applySearch();
+    });
+    search?.addEventListener("input", (event) => {
+      if (terminalSearchComposing || (event && event.isComposing)) return;
+      applySearch();
+    });
     records.forEach((record, index) => record.addEventListener("click", () => {
       select(index);
       if (record.dataset.memory) openMemory(record.dataset.memory);
@@ -1942,9 +2182,16 @@ defineView("inspect", {
         state.filters.q = $("#inspectQuery", node).value.trim();
         go("inspect");
       });
-      $("#inspectQuery", node).addEventListener("keydown", (event) => {
-        if (event.key === "Enter") applyBtn.click();
-      });
+      const inspectInput = $("#inspectQuery", node);
+      if (inspectInput) {
+        let inspectComposing = false;
+        inspectInput.addEventListener("compositionstart", () => { inspectComposing = true; });
+        inspectInput.addEventListener("compositionend", () => { inspectComposing = false; });
+        inspectInput.addEventListener("keydown", (event) => {
+          if (inspectComposing || (event && (event.isComposing || event.keyCode === 229))) return;
+          if (event.key === "Enter") applyBtn.click();
+        });
+      }
     }
     const clearBtn = $("#clearFiltersBtn", node);
     if (clearBtn) {
@@ -2398,12 +2645,31 @@ async function hydratePersonalAlbumImages(root) {
   }));
 }
 
+function closeLightbox(box) {
+  if (!box || box.dataset.closing === "1") return;
+  box.dataset.closing = "1";
+  box.classList.remove("is-open");
+  if (prefersReducedMotion()) {
+    box.remove();
+  } else {
+    window.setTimeout(() => box.remove(), 180);
+  }
+}
+
 function openLightbox(src, caption) {
   const box = document.createElement("div");
   box.className = "lightbox";
   box.innerHTML = '<img src="' + esc(src) + '" alt="" /><div class="lightbox-cap">' + esc(caption || "") + "</div>";
-  box.addEventListener("click", () => box.remove());
+  box.addEventListener("click", () => closeLightbox(box));
   document.body.appendChild(box);
+  if (prefersReducedMotion()) {
+    box.classList.add("is-open");
+  } else {
+    void box.offsetWidth;
+    requestAnimationFrame(() => {
+      if (box.dataset.closing !== "1") box.classList.add("is-open");
+    });
+  }
 }
 
 /* ============================================================
@@ -2733,7 +2999,7 @@ defineView("synergy", {
         card("表达权威", "谁决定怎么说话", authority) +
         '<div style="display:grid;gap:16px">' +
           card("记忆触动趋势", trends.length + " 个窗口", '<div class="row-list">' + trendRows + "</div>") +
-          card("联动状态", "", '<div class="row-list"><div class="link-item ' + links[0] + '"><span class="link-dot"></span><b>' + esc(links[1]) + "</b><span>" + esc(links[2]) + "</span></div></div>") +
+          card("联动状态", "", '<div class="row-list">' + renderLinkItem(links[0], links[1], links[2]) + "</div>") +
         "</div>" +
       "</div>" +
       '<div class="kpi-row">' + crossCards + "</div>" +
@@ -2742,6 +3008,54 @@ defineView("synergy", {
     );
   },
 });
+
+function renderLinkItem(tone, label, value) {
+  const safeTone = compact(tone) || "is-off";
+  const text = compact(value) || "-";
+  return (
+    '<div class="link-item ' + esc(safeTone) + '">' +
+    '<span class="link-dot" aria-hidden="true"></span>' +
+    '<span class="link-label">' + esc(label) + "</span>" +
+    '<span class="link-value" title="' + esc(text) + '">' + esc(text) + "</span>" +
+    "</div>"
+  );
+}
+
+function renderP6StatusCard(p6) {
+  if (!p6 || typeof p6 !== "object") return "";
+  const counts = p6.counts && typeof p6.counts === "object" ? p6.counts : {};
+  const health = compact(p6.health);
+  const healthTone = health === "ready" ? "ok" : health === "degraded" ? "warn" : "";
+  const tiles = [
+    ["统一档案", counts.profiles],
+    ["身份映射", counts.identity_links],
+    ["审计事件", counts.audit_events],
+    ["运维记录", counts.operations],
+  ];
+  const kpiGrid =
+    '<div class="p6-kpi-grid">' +
+    tiles
+      .map(
+        (tile) =>
+          '<div class="p6-kpi-tile">' +
+          '<span class="p6-kpi-label">' + esc(tile[0]) + "</span>" +
+          '<span class="p6-kpi-value">' + esc(health === "ready" ? fmtInt(tile[1]) : "—") + "</span>" +
+          "</div>"
+      )
+      .join("") +
+    "</div>";
+  const rawDetails =
+    '<details class="p6-raw-details">' +
+    "<summary>查看原始契约 JSON</summary>" +
+    '<pre class="p6-raw-pre">' + esc(jsonPreview(p6)) + "</pre>" +
+    "</details>";
+  return card(
+    "P6 只读状态",
+    health === "ready" ? "陪伴插件提供的状态" : "暂无法核实陪伴插件状态",
+    kpiGrid + rawDetails,
+    badge("状态：" + healthText(health), healthTone)
+  );
+}
 
 /* ============================================================
    视图：陪伴插件联动
@@ -2784,13 +3098,29 @@ defineView("companion", {
       installed ? (status.dailyPlanEnabled ? "已启用" : "未启用") : "不可用",
     ]);
     items.push([
-      offOr(status.detailEnabled, true),
+      !status.available ? "is-off" : status.detailEnabled ? "is-ok" : status.roleStateManaged ? "is-off" : "is-warn",
       "细化增强",
-      installed ? (status.detailEnabled ? "已启用" : "未启用") : "不可用",
+      !status.available
+        ? "不可用"
+        : status.detailEnabled
+          ? "已启用"
+          : status.roleStateManaged
+            ? "V2 已由角色状态统一接管"
+            : "未启用",
     ]);
     if (installed && data.personal && data.personal.available) {
-      items.push(["is-ok", "可选日期", (data.personal.dates || []).length + " 天有记录"]);
-      items.push(["is-ok", "相册", ((data.personal.snapshot || {}).album || []).length + " 张"]);
+      const dateCount = (data.personal.dates || []).length;
+      const albumCount = ((data.personal.snapshot || {}).album || []).length;
+      items.push([
+        dateCount > 0 ? "is-ok" : "is-off",
+        "可选日期",
+        dateCount > 0 ? fmtInt(dateCount) + " 天有记录" : "暂无记录",
+      ]);
+      items.push([
+        albumCount > 0 ? "is-ok" : "is-off",
+        "相册",
+        albumCount > 0 ? fmtInt(albumCount) + " 张" : "0 张（当前日期暂无导出）",
+      ]);
     }
 
     const bridgeReason = compact(bridge.reason_code);
@@ -2805,7 +3135,7 @@ defineView("companion", {
           "联动状态",
           !installed ? "未安装陪伴插件" : status.available ? "已连接" : "已安装但未连通",
           '<div class="row-list" style="gap:6px">' +
-            items.map((item) => '<div class="link-item ' + item[0] + '"><span class="link-dot"></span><b>' + esc(item[1]) + "</b><span>" + esc(item[2]) + "</span></div>").join("") +
+            items.map((item) => renderLinkItem(item[0], item[1], item[2])).join("") +
             "</div>" +
             (bridgeReason && installed
               ? '<p class="section-note"' + (REASON_TEXT[bridgeReason] ? ' title="' + esc(bridgeReason) + '"' : "") + ">"
@@ -2827,13 +3157,11 @@ defineView("companion", {
               ? "<dt>表达权威</dt><dd>private_companion</dd>"
               : "<dt>表达权威</dt><dd>无（未安装陪伴插件）</dd>") +
             "<dt>记忆角色</dt><dd>召回可见性与提及上限</dd>" +
-            (p6 ? "<dt>P6 状态</dt><dd>" + esc(compact(p6.health) || compact(p6.state) || "-") + "</dd>" : "") +
+            (p6 ? "<dt>P6 状态</dt><dd>" + esc(healthText(compact(p6.health) || compact(p6.state))) + "</dd>" : "") +
             "</dl>"
         ) +
       "</div>" +
-      (p6
-        ? card("P6 只读状态", "由陪伴插件产出", '<pre style="margin:0;font-size:11.5px;line-height:1.6;color:var(--text-2);white-space:pre-wrap;word-break:break-all">' + esc(jsonPreview(p6)) + "</pre>")
-        : "") +
+      renderP6StatusCard(p6) +
       "</div>"
     );
   },
@@ -3257,23 +3585,250 @@ defineView("chatimport", {
    ============================================================ */
 const PRESET_LABELS = { light: "轻量", standard: "标准", companion: "陪伴" };
 let migrateOutput = null;
+let migrateDbShrinkReport = null;
+
+function describeAutoVacuum(mode) {
+  const n = Number(mode);
+  if (n === 2) return "增量回收已开启";
+  if (n === 1) return "全量自动回收";
+  return "未开启增量回收";
+}
+
+function describeVacuumMode(mode) {
+  const text = compact(mode);
+  if (!text || text === "none") return "无须回收";
+  if (text === "incremental_vacuum") return "增量无损回收";
+  if (text === "full_vacuum_incremental_enabled") return "深度压缩（全量 VACUUM）并开启增量回收";
+  if (text.indexOf("disk_usage_unavailable") >= 0) return "无法读取磁盘余量已安全取消深度压缩";
+  if (text.indexOf("insufficient_disk_space") >= 0) return "磁盘剩余空间不足已取消深度压缩";
+  return text;
+}
+
+function renderDbHealthCard(dbHealthRes, shrinkReport) {
+  const actions =
+    '<button class="btn is-sm" type="button" id="dbHealthRefreshBtn">刷新体检</button>' +
+    '<button class="btn is-sm" type="button" id="dbGoPerfBtn">前往性能调优 →</button>';
+
+  if (!dbHealthRes || !dbHealthRes.ok) {
+    const errText = compact(dbHealthRes && dbHealthRes.error) || "无法读取数据库体检信息";
+    const isAdminErr = /admin_required|管理员/i.test(errText);
+    const body =
+      '<div class="db-health-notice">' +
+        '<b>' + esc(isAdminErr ? "需要面板管理员身份" : "暂未获取到体检快照") + "</b>" +
+        "<p>" + esc(isAdminErr ? "请以 AstrBot 面板管理员账号登录后查看数据库体积体检与执行一键瘦身。" : errText) + "</p>" +
+      "</div>";
+    return '<div id="dbHealthCard" class="db-health-wrap">' + card("数据库体检与一键瘦身", "查看主库 / WAL / 副库占用与向量精度分布，无损释放空闲空间", body, actions, "db-health-card") + "</div>";
+  }
+
+  const health = dbHealthRes.health || {};
+  const primary = health.primary || {};
+  const files = primary.files || {};
+  const scoped = health.scoped || {};
+  const emb = primary.embeddings || {};
+  const preflight = primary.disk_preflight || null;
+  const recs = Array.isArray(primary.recommendations) ? primary.recommendations : [];
+  const targetPrecision = compact(primary.vector_precision || health.configured_vector_precision, "float32");
+
+  const kpis =
+    '<div class="db-kpi-grid">' +
+      '<div class="db-kpi">' +
+        '<span class="db-kpi-label">主库总占用</span>' +
+        '<strong class="db-kpi-val">' + esc(fmtBytes(primary.total_bytes)) + "</strong>" +
+        '<span class="db-kpi-sub">主库 ' + esc(fmtBytes(files.db_bytes)) + " · WAL " + esc(fmtBytes(files.wal_bytes)) + "</span>" +
+      "</div>" +
+      '<div class="db-kpi">' +
+        '<span class="db-kpi-label">副库占用</span>' +
+        '<strong class="db-kpi-val">' + esc(fmtBytes(scoped.total_bytes || 0)) + "</strong>" +
+        '<span class="db-kpi-sub">范围状态与操作副库</span>' +
+      "</div>" +
+      '<div class="db-kpi">' +
+        '<span class="db-kpi-label">可回收空闲页</span>' +
+        '<strong class="db-kpi-val">' + esc(fmtBytes(primary.freelist_bytes || 0)) + "</strong>" +
+        '<span class="db-kpi-sub">' + esc(fmtInt(primary.freelist_count || 0)) + " 页 · " + esc(describeAutoVacuum(primary.auto_vacuum)) + "</span>" +
+      "</div>" +
+      '<div class="db-kpi">' +
+        '<span class="db-kpi-label">预计转码可省</span>' +
+        '<strong class="db-kpi-val' + (Number(emb.estimated_transcode_savings_bytes || 0) > 0 ? " is-highlight" : "") + '">' + esc(fmtBytes(emb.estimated_transcode_savings_bytes || 0)) + "</strong>" +
+        '<span class="db-kpi-sub">当前配置精度：' + esc(targetPrecision) + "</span>" +
+      "</div>" +
+    "</div>";
+
+  const totalRows = Math.max(0, int(emb.total_rows));
+  const f64 = Math.max(0, int(emb.float64_rows));
+  const f32 = Math.max(0, int(emb.float32_rows));
+  const f16 = Math.max(0, int(emb.float16_rows));
+  const jsonRows = Math.max(0, int(emb.json_rows));
+  const orphans = Math.max(0, int(emb.archived_orphan_rows));
+  const pct = (n) => (totalRows > 0 ? Math.max(n > 0 ? 2 : 0, Math.round((n / totalRows) * 1000) / 10) : 0);
+
+  const vecBar =
+    '<div class="db-vec-section">' +
+      '<div class="db-vec-head">' +
+        '<span class="db-vec-title">向量存储精度分布（共 ' + esc(fmtInt(totalRows)) + " 条 · 约 " + esc(fmtBytes(emb.vector_bytes || 0)) + "）</span>" +
+        (orphans > 0 ? '<span class="db-vec-orphan">含 ' + esc(fmtInt(orphans)) + " 条已归档/孤儿向量可清理</span>" : '<span class="db-vec-clean">无孤儿向量残留</span>') +
+      "</div>" +
+      '<div class="db-vec-bar" aria-label="向量存储精度占比">' +
+        (totalRows > 0
+          ? (f64 > 0 ? '<i class="seg-f64" style="width:' + pct(f64) + '%" title="float64: ' + f64 + '"></i>' : "") +
+            (f32 > 0 ? '<i class="seg-f32" style="width:' + pct(f32) + '%" title="float32: ' + f32 + '"></i>' : "") +
+            (f16 > 0 ? '<i class="seg-f16" style="width:' + pct(f16) + '%" title="float16: ' + f16 + '"></i>' : "") +
+            (jsonRows > 0 ? '<i class="seg-json" style="width:' + pct(jsonRows) + '%" title="JSON: ' + jsonRows + '"></i>' : "")
+          : '<i class="seg-empty" style="width:100%"></i>') +
+      "</div>" +
+      '<div class="db-vec-legend">' +
+        '<span><em class="dot-f64"></em>旧版 float64：' + esc(fmtInt(f64)) + "</span>" +
+        '<span><em class="dot-f32"></em>标准 float32：' + esc(fmtInt(f32)) + "</span>" +
+        '<span><em class="dot-f16"></em>半精度 float16：' + esc(fmtInt(f16)) + "</span>" +
+        '<span><em class="dot-json"></em>旧 JSON：' + esc(fmtInt(jsonRows)) + "</span>" +
+      "</div>" +
+    "</div>";
+
+  const recHtml = recs.length
+    ? '<ul class="db-rec-list">' + recs.map((item) => "<li>" + esc(item) + "</li>").join("") + "</ul>"
+    : '<div class="db-rec-ok">数据库体积与索引状态健康，当前无需强制整理。</div>';
+
+  const scopedPreflight = scoped.disk_preflight || null;
+  let preflightHtml = "";
+  if (preflight && preflight.ok === false) {
+    preflightHtml =
+      '<div class="db-preflight-warn">' +
+        "<b>深度压缩空间预检未通过</b>" +
+        "<span>" + esc(preflight.message || "磁盘剩余空间不足 2.2 倍主库大小 + 64 MiB 或无法读取余量，已安全阻断全量 VACUUM。") + "</span>" +
+      "</div>";
+  } else if (scopedPreflight && scopedPreflight.ok === false) {
+    preflightHtml =
+      '<div class="db-preflight-warn">' +
+        "<b>副库深度压缩空间预检未通过</b>" +
+        "<span>" + esc(scopedPreflight.message || "副库磁盘剩余空间不足 2.2 倍副库大小 + 64 MiB 或无法读取余量，已安全阻断副库全量 VACUUM。") + "</span>" +
+      "</div>";
+  } else if (preflight && preflight.available_free_bytes != null) {
+    preflightHtml =
+      '<div class="db-preflight-ok">' +
+        "磁盘当前剩余约 " + esc(fmtBytes(preflight.available_free_bytes)) +
+        "（满足深度压缩 2.2× 安全门槛 " + esc(fmtBytes(preflight.required_free_bytes)) + "）" +
+      "</div>";
+  }
+
+  let reportHtml = "";
+  if (shrinkReport && shrinkReport.ok) {
+    const pRes = shrinkReport.primary || {};
+    const tc = pRes.transcode || {};
+    reportHtml =
+      '<div class="db-shrink-report">' +
+        '<b>最近一次瘦身结果：' + esc(fmtBytes(pRes.before_bytes)) + " → " + esc(fmtBytes(pRes.after_bytes)) +
+        "（释放 " + esc(fmtBytes(pRes.bytes_reclaimed)) + "）</b>" +
+        "<span>转码向量 " + esc(fmtInt(tc.transcoded || 0)) + " 条 · 清理已归档/无主向量索引 " + esc(fmtInt(tc.purged_orphans || 0)) +
+        " 条 · 回收方式：" + esc(describeVacuumMode(pRes.vacuum_mode)) + "</span>" +
+        (shrinkReport.notice ? '<span class="db-shrink-notice">' + esc(shrinkReport.notice) + "</span>" : "") +
+      "</div>";
+  }
+
+  const actionBar =
+    '<div class="db-action-bar">' +
+      '<div class="db-action-btns">' +
+        '<button class="btn is-primary" type="button" id="dbShrinkRegularBtn">一键常规无损瘦身（推荐）</button>' +
+        '<button class="btn is-warn-outline" type="button" id="dbShrinkFullBtn">深度整理压缩（全量 VACUUM）</button>' +
+      "</div>" +
+      '<div class="db-action-hint">常规瘦身在线执行不卡聊天：仅整理向量存储、清理已归档/无主向量索引与超期内部回执，绝不删除任何记忆、聊天原文、人物关系或配置；深度压缩会重建主库文件彻底归还硬盘空间（同样绝不删除任何业务数据），期间写入短暂暂停数秒。</div>' +
+    "</div>";
+
+  return (
+    '<div id="dbHealthCard" class="db-health-wrap">' +
+    card(
+      "数据库体检与一键瘦身",
+      "实时查看主库、WAL、副库占用与向量精度分布，一键安全释放冗余体积",
+      kpis + vecBar + recHtml + preflightHtml + reportHtml + actionBar,
+      actions,
+      "db-health-card"
+    ) +
+    "</div>"
+  );
+}
+
+function fetchDbHealthSnapshot() {
+  return apiGet("/maintenance/db_health")
+    .then((res) => ({ ok: true, health: (res && res.health) || res || null }))
+    .catch((err) => ({ ok: false, error: (err && err.message) || "数据库体检读取失败" }));
+}
+
+function renderMigrateOutputContent(output) {
+  return output
+    ? '<pre style="margin:0;font-size:11.5px;line-height:1.6;color:var(--text-2);white-space:pre-wrap;word-break:break-all">' + esc(jsonPreview(output)) + "</pre>"
+    : emptyState("还没有输出", "执行任一操作后，结果会显示在这里。");
+}
+
+async function copyTextValue(text) {
+  const value = String(text || "").trim();
+  if (!value) return false;
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+    try {
+      await navigator.clipboard.writeText(value);
+      return true;
+    } catch (_) {
+      // Fallback to execCommand below for insecure contexts / embedded WebViews.
+    }
+  }
+  try {
+    const area = document.createElement("textarea");
+    area.value = value;
+    area.setAttribute("readonly", "readonly");
+    area.style.position = "fixed";
+    area.style.opacity = "0";
+    document.body.appendChild(area);
+    area.select();
+    const ok = document.execCommand && document.execCommand("copy");
+    document.body.removeChild(area);
+    return !!ok;
+  } catch (_) {
+    return false;
+  }
+}
+
+function renderAllowedPathHint(label, dirPath) {
+  const cleanPath = compact(dirPath);
+  if (!cleanPath) return "";
+  return (
+    '<div class="allowed-path-hint">' +
+    '<span class="allowed-path-hint-text">' +
+    esc(label) +
+    '：<code class="allowed-path-hint-code">' +
+    esc(cleanPath) +
+    "</code></span>" +
+    '<button class="btn is-sm allowed-path-hint-btn" type="button" data-copy-path="' +
+    esc(cleanPath) +
+    '">复制路径</button>' +
+    "</div>"
+  );
+}
 
 defineView("migrate", {
   title: "维护与迁移",
   navLabel: "维护与迁移",
   eyebrow: "Import · Maintenance",
-  hint: "运行预设、运维诊断、可移植数据、LivingMemory 迁移与可回滚审计",
+  hint: "数据库体检瘦身、功能预设、运维诊断、可移植数据、LivingMemory 迁移与可回滚审计",
   async load() {
-    const preset = await apiTry(() => apiGet("/operations/preset"), { preset: {} });
-    return { preset: preset.preset || {}, output: migrateOutput };
+    const [preset, dbHealth] = await Promise.all([
+      apiTry(() => apiGet("/operations/preset"), { preset: {}, allowed_import_roots: {} }),
+      fetchDbHealthSnapshot(),
+    ]);
+    return {
+      preset: preset.preset || {},
+      dbHealth,
+      dbShrinkReport: migrateDbShrinkReport,
+      allowedRoots: preset.allowed_import_roots || {},
+      output: migrateOutput,
+    };
   },
   render(data) {
     const preset = data.preset || {};
+    const allowedRoots = data.allowedRoots || {};
     const current = compact(preset.preset) || compact(preset.current) || "-";
 
+    const dbHealthCard = renderDbHealthCard(data.dbHealth, data.dbShrinkReport);
+
     const presets =
-      '<div class="tool-block"><b>1. 运行预设</b>' +
-      "<p>轻量关闭外部检索调用；标准平衡功能与成本；陪伴提高关系与连续性记忆预算。已有 Provider 选择不会被覆盖。</p>" +
+      '<div class="tool-block"><b>1. 功能预设（轻量 / 标准 / 陪伴）</b>' +
+      "<p>控制「记多少、用哪些能力」：轻量关闭外部检索调用；标准平衡功能与成本；陪伴提高关系与连续性记忆预算。与「设置 → 性能调优」互不冲突，已有 Provider 选择不会被覆盖。</p>" +
       '<div class="tool-actions">' +
       Object.keys(PRESET_LABELS)
         .map((key) => '<button class="btn is-sm' + (current === key ? " is-primary" : "") + '" type="button" data-preset="' + key + '">' + PRESET_LABELS[key] + "</button>")
@@ -3291,8 +3846,12 @@ defineView("migrate", {
       {
         title: "3. 可移植数据",
         desc: "仅用于本插件导出的 UTF-8 JSONL，包含记忆、身份、关系、时间线与 ACL。",
+        pathHint: renderAllowedPathHint(
+          "当前允许存放目录",
+          allowedRoots.portable_export_dir || allowedRoots.memory_data_dir
+        ),
         input: "portablePath",
-        placeholder: "导入时填写 JSONL 路径；导出无需填写",
+        placeholder: "导入时填写允许目录内的 JSONL 路径；导出无需填写",
         actions: [
           ["portableExportBtn", "导出"],
           ["portablePreviewBtn", "预览"],
@@ -3301,9 +3860,13 @@ defineView("migrate", {
       },
       {
         title: "4. LivingMemory 导入",
-        desc: "先预览可导入数量和跳过原因，再执行导入。当前策略只导入完整摘要。",
+        desc: "先预览可导入数量和跳过原因，再执行导入。支持填 .db 文件或所在目录路径，留空自动扫描。",
+        pathHint: renderAllowedPathHint(
+          "当前允许存放目录（plugin_data）",
+          allowedRoots.plugin_data_dir || allowedRoots.memory_data_dir
+        ),
         input: "lmPath",
-        placeholder: "LivingMemory 数据库路径，可留空自动扫描",
+        placeholder: "LivingMemory 数据库文件或目录路径，可留空自动扫描",
         actions: [
           ["lmPreviewBtn", "预览导入"],
           ["lmRunBtn", "执行导入"],
@@ -3313,7 +3876,7 @@ defineView("migrate", {
         title: "5. 内容修复",
         desc: "修复早期导入后只剩旧库编号的记忆。",
         input: "lmRepairPath",
-        placeholder: "LivingMemory 数据库路径，可留空自动扫描",
+        placeholder: "LivingMemory 数据库文件或目录路径，可留空自动扫描",
         actions: [["lmRepairBtn", "修复内容"]],
       },
       {
@@ -3361,7 +3924,7 @@ defineView("migrate", {
           : "";
         return (
           '<div class="tool-block"><b>' + esc(tool.title) + "</b><p>" + esc(tool.desc) + "</p>" +
-          input + audits +
+          (tool.pathHint || "") + input + audits +
           '<div class="tool-actions">' +
           (tool.actions || [])
             .map((row) => '<button class="btn is-sm' + (tool.danger ? " is-danger" : "") + '" type="button" id="' + row[0] + '">' + esc(row[1]) + "</button>")
@@ -3372,20 +3935,112 @@ defineView("migrate", {
       .join("");
 
     return (
+      '<div id="dbHealthSlot">' + dbHealthCard + "</div>" +
       '<div class="grid split-2">' +
       card("维护工具", "按顺序执行更稳妥", presets + tools) +
       card(
         "输出",
         "最近一次操作结果",
-        data.output
-          ? '<pre style="margin:0;font-size:11.5px;line-height:1.6;color:var(--text-2);white-space:pre-wrap;word-break:break-all">' + esc(jsonPreview(data.output)) + "</pre>"
-          : emptyState("还没有输出", "执行任一操作后，结果会显示在这里。")
+        '<div id="migrateOutputSlot">' + renderMigrateOutputContent(data.output) + "</div>"
       ) +
       "</div>"
     );
   },
   mount(node) {
-    const run = async (label, fn) => {
+    let dbHealthRefreshBusy = false;
+    const syncMigrateOutputSlot = () => {
+      const outputSlot = $("#migrateOutputSlot", node);
+      if (outputSlot) outputSlot.innerHTML = renderMigrateOutputContent(migrateOutput);
+    };
+
+    const runDbShrink = async (fullVacuum) => {
+      if (fullVacuum) {
+        const confirmed = await showInlineConfirmation(
+          "确认执行深度整理压缩（全量 VACUUM）",
+          "将重写记忆主库并开启增量回收，以彻底归还空闲磁盘空间。仅整理向量存储、清理已归档/无主向量索引与超期内部回执，绝不删除任何记忆、聊天原文、人物关系或配置。执行期间记忆写入会短暂暂停数秒（不影响日常聊天放行），且系统会对主库与副库分别预检磁盘剩余空间 ≥ 2.2 倍库大小 + 64 MiB（无法读取磁盘余量时将自动安全阻断）。确定继续？",
+          "开始深度压缩"
+        );
+        if (!confirmed) return;
+      }
+      const label = fullVacuum ? "深度整理压缩" : "一键常规无损瘦身";
+      await withBusy(label + "中…", async () => {
+        try {
+          const res = await apiPost("/maintenance/db_optimize", { run_full_vacuum: Boolean(fullVacuum) });
+          migrateDbShrinkReport = res;
+          migrateOutput = res;
+          const reclaimed = res && res.primary ? fmtBytes(res.primary.bytes_reclaimed || 0) : "0 B";
+          toast(label + "完成（释放 " + reclaimed + "）", "ok");
+          invalidatePool();
+        } catch (error) {
+          migrateOutput = { error: error.message };
+          toast(label + "失败：" + error.message, "error");
+        }
+        syncMigrateOutputSlot();
+        await refreshDbHealthInPlace({ showToast: false });
+      });
+    };
+
+    const bindDbHealthControls = () => {
+      const slot = $("#dbHealthSlot", node) || node;
+      const refreshHealthBtn = $("#dbHealthRefreshBtn", slot);
+      if (refreshHealthBtn) {
+        refreshHealthBtn.addEventListener("click", () => refreshDbHealthInPlace({ showToast: true }));
+      }
+      const goPerfBtn = $("#dbGoPerfBtn", slot);
+      if (goPerfBtn) {
+        goPerfBtn.addEventListener("click", () => go("performance"));
+      }
+      const shrinkRegularBtn = $("#dbShrinkRegularBtn", slot);
+      if (shrinkRegularBtn) shrinkRegularBtn.addEventListener("click", () => runDbShrink(false));
+      const shrinkFullBtn = $("#dbShrinkFullBtn", slot);
+      if (shrinkFullBtn) shrinkFullBtn.addEventListener("click", () => runDbShrink(true));
+    };
+
+    const refreshDbHealthInPlace = async (opts) => {
+      if (dbHealthRefreshBusy) return;
+      dbHealthRefreshBusy = true;
+      const slot = $("#dbHealthSlot", node);
+      const refreshBtn = $("#dbHealthRefreshBtn", slot || node);
+      const prevBtnText = refreshBtn ? refreshBtn.textContent : "";
+      const activeEl = typeof document !== "undefined" ? document.activeElement : null;
+      const focusedId =
+        activeEl && activeEl.id && slot && typeof slot.contains === "function" && slot.contains(activeEl)
+          ? activeEl.id
+          : "";
+      if (refreshBtn) {
+        refreshBtn.disabled = true;
+        refreshBtn.textContent = "体检刷新中…";
+      }
+      try {
+        const nextHealth = await fetchDbHealthSnapshot();
+        if (node.isConnected === false || state.view !== "migrate") return;
+        if (slot) {
+          slot.innerHTML = renderDbHealthCard(nextHealth, migrateDbShrinkReport);
+          bindDbHealthControls();
+          if (focusedId) {
+            const nextFocused = $("#" + focusedId.replace(/[^a-zA-Z0-9_-]/g, "\\$&"), slot);
+            if (nextFocused && !nextFocused.disabled && typeof nextFocused.focus === "function") {
+              try { nextFocused.focus({ preventScroll: true }); } catch (err) { nextFocused.focus(); }
+            }
+          }
+        }
+        if (opts && opts.showToast) {
+          toast(
+            nextHealth.ok ? "数据库体检已刷新" : ("体检刷新失败：" + (nextHealth.error || "未知错误")),
+            nextHealth.ok ? "ok" : "error"
+          );
+        }
+      } finally {
+        dbHealthRefreshBusy = false;
+        const currentBtn = $("#dbHealthRefreshBtn", slot || node);
+        if (currentBtn && currentBtn === refreshBtn) {
+          currentBtn.disabled = false;
+          currentBtn.textContent = prevBtnText || "刷新体检";
+        }
+      }
+    };
+
+    const run = async (label, fn, runOpts) => {
       await withBusy(label + "…", async () => {
         try {
           migrateOutput = await fn();
@@ -3394,12 +4049,65 @@ defineView("migrate", {
           migrateOutput = { error: error.message };
           toast(label + "失败：" + error.message, "error");
         }
-        go("migrate");
+        syncMigrateOutputSlot();
+        if (runOpts && runOpts.refreshPreset) {
+          const presetRes = await apiTry(() => apiGet("/operations/preset"), null);
+          const activePreset = compact(
+            (presetRes && presetRes.preset && (presetRes.preset.preset || presetRes.preset.current)) ||
+            (migrateOutput && !migrateOutput.error && runOpts.refreshPreset)
+          );
+          if (activePreset) {
+            $$("[data-preset]", node).forEach((btn) => {
+              btn.classList.toggle("is-primary", btn.dataset.preset === activePreset);
+            });
+            const badge = $(".tool-block .badge", node);
+            if (badge) badge.textContent = "当前：" + (PRESET_LABELS[activePreset] || activePreset);
+          }
+        }
+        if (/导入|迁移|修复|维护|清空/.test(label)) {
+          await refreshDbHealthInPlace({ showToast: false });
+        }
       });
     };
 
+    bindDbHealthControls();
+
+    if (state.pendingViewFocus && state.pendingViewFocus.viewId === "migrate") {
+      const targetId = state.pendingViewFocus.target;
+      state.pendingViewFocus = null;
+      const targetEl = targetId ? $("#" + targetId, node) : null;
+      if (targetEl) {
+        requestAnimationFrame(() => {
+          const hitBox =
+            typeof targetEl.closest === "function" && targetEl.closest(".tool-block")
+              ? targetEl.closest(".tool-block")
+              : targetEl;
+          try {
+            hitBox.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "center" });
+          } catch (err) { /* 忽略 */ }
+          hitBox.classList.remove("is-search-hit");
+          void hitBox.offsetWidth;
+          hitBox.classList.add("is-search-hit");
+          window.setTimeout(() => hitBox.classList.remove("is-search-hit"), 2200);
+          if (typeof targetEl.focus === "function") {
+            if (typeof targetEl.hasAttribute === "function" && !targetEl.hasAttribute("tabindex") && !/^(INPUT|SELECT|TEXTAREA|BUTTON|A)$/.test(String(targetEl.tagName || ""))) {
+              targetEl.setAttribute("tabindex", "-1");
+            }
+            try { targetEl.focus({ preventScroll: true }); } catch (err) { /* 忽略 */ }
+          }
+        });
+      }
+    }
+
     $$("[data-preset]", node).forEach((button) => {
-      button.addEventListener("click", () => run("应用预设", () => apiPost("/operations/preset", { preset: button.dataset.preset })));
+      button.addEventListener("click", () => run("应用预设", () => apiPost("/operations/preset", { preset: button.dataset.preset }), { refreshPreset: button.dataset.preset }));
+    });
+
+    $$("[data-copy-path]", node).forEach((button) => {
+      button.addEventListener("click", async () => {
+        const copied = await copyTextValue(button.dataset.copyPath || "");
+        toast(copied ? "已复制允许目录路径" : "复制失败，请手动选中路径复制", copied ? "ok" : "error");
+      });
     });
 
     const bind = (id, fn, label) => {
@@ -3667,34 +4375,31 @@ defineView("processed", batchesView("processed", "processed", () => processedOff
 /* ============================================================
    视图：模块配置
    ============================================================ */
-const MODULE_LABELS = {
-  appearance: "外观",
-  memory_capture: "记忆捕获",
-  scope_control: "范围控制",
-  portrait: "统一画像",
-  memory_summary: "记忆摘要",
-  historical_chat_import: "历史聊天导入",
-  retrieval: "检索",
-  retrieval_advanced: "检索进阶",
-  memory_injection: "记忆注入",
-  conversation_memory: "对话记忆",
-  conversation_memory_advanced: "对话记忆进阶",
-  core_memory: "核心记忆",
-  context_orchestration: "上下文编排",
-  context_orchestration_advanced: "上下文编排进阶",
-  private_companion_bridge: "陪伴桥接",
-  visibility: "可见性",
-  memory_tools: "记忆工具",
-  memory_reconstruction: "记忆重建",
-  knowledge_graph: "知识图谱",
-  livingmemory_migration: "LivingMemory 迁移",
-  maintenance: "维护",
-  maintenance_audit: "记忆审计",
-  maintenance_decay: "记忆衰减",
-  memory_assertions: "记忆断言",
-  source_semantic: "原文语义",
-  startup: "启动",
-};
+// 与 search-engine.js 共用单一真相源 PANEL_MODULE_LABELS（people.html 与 legacy.html 零分叉）
+const MODULE_LABELS =
+  (typeof window !== "undefined" &&
+    window &&
+    window.MemorySearchEngine &&
+    window.MemorySearchEngine.PANEL_MODULE_LABELS) ||
+  {};
+
+function moduleLabel(id, moduleSchema) {
+  const engine = typeof window !== "undefined" && window ? window.MemorySearchEngine : null;
+  if (engine && typeof engine.resolvePanelModuleLabel === "function") {
+    return engine.resolvePanelModuleLabel(id, moduleSchema, MODULE_LABELS);
+  }
+  if (MODULE_LABELS[id]) return MODULE_LABELS[id];
+  const desc = compact(moduleSchema && moduleSchema.description);
+  return desc || compact(id);
+}
+
+function moduleSubtitle(id, moduleSchema) {
+  const title = moduleLabel(id, moduleSchema);
+  const hint = compact(moduleSchema && moduleSchema.hint);
+  if (hint) return hint;
+  const desc = compact(moduleSchema && moduleSchema.description);
+  return desc && desc !== title ? desc : "";
+}
 
 // 2.6.2：面板里只把每个模块最常用的几项摆在明面上，其余收进「高级项」折叠，
 // 免得一个模块几十个输入框糊一屏、找不到该改哪一项。完整配置仍在 AstrBot 配置页。
@@ -3722,7 +4427,13 @@ const CONFIG_COMMON_KEYS = {
   ],
   historical_chat_import: ["qq_max_range_days", "qq_max_messages", "max_retries"],
   retrieval: ["embedding_enabled", "embedding_provider_id", "mode", "rerank_provider_id"],
-  retrieval_advanced: ["embedding_top_k", "embedding_weight", "embedding_score_threshold", "mmr_redundancy_weight"],
+  retrieval_advanced: [
+    "vector_precision",
+    "embedding_top_k",
+    "embedding_weight",
+    "embedding_score_threshold",
+    "mmr_redundancy_weight",
+  ],
   source_semantic: ["enabled", "provider_id"],
   memory_injection: ["enabled", "top_k", "max_chars", "enable_injection_logs"],
   memory_humanization: ["enabled", "vivid_full_days", "no_recall_hint_enabled"],
@@ -3730,6 +4441,7 @@ const CONFIG_COMMON_KEYS = {
   conversation_memory_advanced: [
     "cross_window_group_to_private_enabled",
     "cross_window_private_to_group_enabled",
+    "cross_window_group_to_group_enabled",
     "recent_fact_guard_enabled",
     "topic_shift_guard_enabled",
   ],
@@ -3747,7 +4459,143 @@ const CONFIG_COMMON_KEYS = {
   maintenance_audit: ["enabled", "max_candidates"],
   maintenance_decay: ["memory_decay_after_days", "memory_decay_idle_days", "memory_decay_gradual_enabled"],
   startup: ["background_grace_seconds"],
+  performance: [
+    "profile",
+    "sqlite_cache_size_mb",
+    "sqlite_mmap_size_mb",
+    "sqlite_read_pool_size",
+    "sqlite_synchronous",
+  ],
+  identity: ["merge_platform_accounts"],
 };
+
+const CONFIG_OPTION_LABELS = {
+  "retrieval.mode": {
+    auto: "自动（有重排模型时自动启用）",
+    basic: "基础检索（语义 + 关键词）",
+    rerank: "强制重排",
+  },
+  "memory_capture.proposal_mode": {
+    hybrid: "混合模式（推荐）",
+    summary_first: "阶段总结优先",
+    explicit_only: "仅显式记住",
+  },
+  "context_orchestration.query_mode": {
+    current_message: "按当前消息检索",
+    guarded_companion: "带保护的陪伴协同",
+    companion_augmented: "陪伴上下文增强",
+  },
+  "livingmemory_migration.default_review_status": {
+    auto: "直接生效（auto）",
+    pending: "进入待复核（pending）",
+  },
+  "retrieval_advanced.vector_precision": {
+    float32: "标准精度（float32 · 推荐）",
+    float16: "半精度省流（float16 · 空间直降 75%）",
+  },
+  "performance.profile": {
+    auto: "智能自动（按机器与容器内存自动推荐）",
+    eco: "省资源（1–2G 低配云服 / Docker 容器）",
+    balanced: "均衡推荐（4–8G 日常主机）",
+    turbo: "高性能（16G+ 桌面机 / 大记忆库）",
+    compat: "慢盘 / 稳妥兼容（机械硬盘 / NAS / 弱网）",
+  },
+  "performance.sqlite_synchronous": {
+    auto: "跟随性能档位（auto）",
+    NORMAL: "NORMAL（速度与安全兼顾 · 推荐）",
+    FULL: "FULL（每次提交强刷磁盘 · 防断电）",
+  },
+};
+
+const PERFORMANCE_PROFILE_CHOICES = {
+  auto: {
+    title: "智能自动",
+    tag: "推荐",
+    code: "auto",
+    desc: "自动识别物理内存与 Docker 限额，按需分配资源",
+  },
+  eco: {
+    title: "省资源",
+    tag: "1–2G 低配",
+    code: "eco",
+    desc: "半精度向量 + 关 mmap，压低内存杜绝 OOM",
+  },
+  balanced: {
+    title: "均衡推荐",
+    tag: "4–8G 主机",
+    code: "balanced",
+    desc: "标准精度无损召回，速度与内存均衡平稳",
+  },
+  turbo: {
+    title: "高性能",
+    tag: "16G+ 大库",
+    code: "turbo",
+    desc: "大页缓存 + 最高 1GB mmap + 并发读池全开",
+  },
+  compat: {
+    title: "慢盘兼容",
+    tag: "机械盘 / 弱网",
+    code: "compat",
+    desc: "关 mmap + FULL 严格落盘 + 5 秒宽裕等待预算",
+  },
+};
+
+const VECTOR_PRECISION_CHOICES = {
+  float32: {
+    title: "标准精度",
+    tag: "推荐",
+    code: "float32",
+    desc: "精度无损，空间减半 · 日常首选",
+  },
+  float16: {
+    title: "半精度省流",
+    tag: "省 75% 空间",
+    code: "float16",
+    desc: "空间直降 75%，召回几乎无感 · 低配云服推荐",
+  },
+};
+
+const CONFIG_CHOICE_CARDS = {
+  "retrieval_advanced.vector_precision": VECTOR_PRECISION_CHOICES,
+  "performance.profile": PERFORMANCE_PROFILE_CHOICES,
+};
+
+function fieldOptions(item) {
+  if (item && Array.isArray(item.options) && item.options.length) return item.options;
+  if (item && Array.isArray(item.enum) && item.enum.length) return item.enum;
+  return null;
+}
+
+function renderChoiceCards(key, options, value, choiceMap, locked) {
+  const current = String(value === undefined || value === null || value === "" ? options[0] : value);
+  const cards = options
+    .map((opt) => {
+      const optStr = String(opt);
+      const info = choiceMap[optStr] || { title: optStr, tag: "", code: optStr, desc: "" };
+      const active = current === optStr;
+      return (
+        '<button type="button" class="cfg-choice-card' + (active ? " is-active" : "") + '"' +
+        ' role="radio" aria-checked="' + (active ? "true" : "false") + '"' +
+        ' data-choice-key="' + esc(key) + '" data-choice-val="' + esc(optStr) + '"' +
+        (locked ? " disabled" : "") + ">" +
+        '<span class="cfg-choice-head">' +
+          '<span class="cfg-choice-dot" aria-hidden="true"></span>' +
+          '<strong class="cfg-choice-title">' + esc(info.title) + "</strong>" +
+          (info.tag ? '<span class="cfg-choice-tag">' + esc(info.tag) + "</span>" : "") +
+          (info.code ? '<code class="cfg-choice-code">' + esc(info.code) + "</code>" : "") +
+        "</span>" +
+        (info.desc ? '<span class="cfg-choice-desc">' + esc(info.desc) + "</span>" : "") +
+        "</button>"
+      );
+    })
+    .join("");
+  return (
+    '<div class="cfg-choice-group" role="radiogroup" data-choice-group="' + esc(key) + '">' +
+    '<input type="hidden" id="cfg_' + esc(key) + '" value="' + esc(current) + '"' + (locked ? " disabled" : "") + " />" +
+    cards +
+    "</div>"
+  );
+}
 
 // P8：后端下发的受保护键（可见性 / 桥接闸门 / 凭据类）在面板里只读，
 // 保存时也不提交——面板不能成为修改安全键的通道。
@@ -3761,12 +4609,29 @@ function isProtectedConfigKey(guard, moduleId, key) {
   return guard.modules.has(moduleId) || guard.keys.has(moduleId + "." + key);
 }
 
+function orderedCommonKeys(moduleId, items) {
+  const preferred = CONFIG_COMMON_KEYS[moduleId] || [];
+  const out = [];
+  const seen = new Set();
+  for (let i = 0; i < preferred.length; i += 1) {
+    const key = preferred[i];
+    if (Object.prototype.hasOwnProperty.call(items, key) && !seen.has(key)) {
+      seen.add(key);
+      out.push(key);
+    }
+  }
+  return out;
+}
+
 defineView("config", {
   title: "模块配置",
   navLabel: "模块配置",
   eyebrow: "Settings · Config",
   hint: "按模块调整检索、注入、编排与维护策略，保存后立即写入插件配置",
-  async load() {
+  async load(opts) {
+    if (opts && opts.useCachedSchema && state.configSchema && state.configSchema.schema) {
+      return state.configSchema;
+    }
     const result = await apiGet("/config/schema");
     state.configSchema = result;
     return result;
@@ -3781,74 +4646,107 @@ defineView("config", {
     const moduleValues = values[moduleId] || {};
     const items = moduleSchema.items || {};
     const guard = protectedConfigSets(data);
+    const totalFields = modules.reduce((sum, key) => sum + Object.keys((schema[key] || {}).items || {}).length, 0);
 
-    const nav = modules
-      .map(
-        (key) =>
-          '<button type="button" class="' + (key === moduleId ? "is-active" : "") + '" data-module="' + esc(key) + '">' +
-          "<span>" + esc(MODULE_LABELS[key] || key) + "</span>" +
-          "<em>" + Object.keys((schema[key] || {}).items || {}).length + "</em></button>"
-      )
-      .join("");
+    const navSearch =
+      '<button type="button" class="config-nav-search" data-open-config-search aria-label="全局搜索所有配置项">' +
+      icon("search", "config-nav-search-icon") +
+      "<span>搜索全部 " + fmtInt(totalFields) + " 项…</span>" +
+      '<kbd class="cfg-kbd">' + esc(shortcutBadgeText()) + "</kbd>" +
+      "</button>";
 
-    const commonKeySet = new Set(CONFIG_COMMON_KEYS[moduleId] || []);
-    const commonKeys = Object.keys(items).filter((key) => commonKeySet.has(key));
+    const nav =
+      navSearch +
+      modules
+        .map((key) => {
+          const active = key === moduleId;
+          return (
+            '<button type="button" class="' + (active ? "is-active" : "") + '"' +
+            (active ? ' aria-current="page"' : "") +
+            ' data-module="' + esc(key) + '">' +
+            "<span>" + esc(moduleLabel(key, schema[key])) + "</span>" +
+            "<em>" + Object.keys((schema[key] || {}).items || {}).length + "</em></button>"
+          );
+        })
+        .join("");
+
+    const commonKeys = orderedCommonKeys(moduleId, items);
+    const commonKeySet = new Set(commonKeys);
     const advancedKeys = Object.keys(items).filter((key) => !commonKeySet.has(key));
     const renderFields = (keys) =>
       keys
         .map((key) => {
-        const item = items[key] || {};
-        const value = moduleValues[key] === undefined ? item.default : moduleValues[key];
-        const desc = compact(item.description) || key;
-        const hint = compact(item.hint);
-        const locked = isProtectedConfigKey(guard, moduleId, key);
-        let input;
-        if (Array.isArray(item.options) && item.options.length) {
-          input =
-            '<select id="cfg_' + esc(key) + '">' +
-            item.options
-              .map((opt) => '<option value="' + esc(opt) + '"' + (String(value) === String(opt) ? " selected" : "") + ">" + esc(opt) + "</option>")
-              .join("") +
-            "</select>";
-        } else if (item.type === "bool" || item.type === "boolean") {
-          input =
-            '<label class="switch"><input type="checkbox" id="cfg_' + esc(key) + '"' + (value ? " checked" : "") + ' /><span class="switch-track"></span><span>' + (value ? "已启用" : "已关闭") + "</span></label>";
-        } else if (item.type === "int" || item.type === "float" || item.type === "number") {
-          input = '<input type="number" id="cfg_' + esc(key) + '" value="' + esc(value === undefined || value === null ? "" : value) + '" step="' + (item.type === "float" ? "0.01" : "1") + '" />';
-        } else if (item.type === "list" || Array.isArray(value)) {
-          input = '<input type="text" id="cfg_' + esc(key) + '" value="' + esc(Array.isArray(value) ? value.join(",") : compact(value)) + '" />';
-        } else {
-          input = '<input type="text" id="cfg_' + esc(key) + '" value="' + esc(value === undefined || value === null ? "" : value) + '" />';
-        }
-        if (locked) input = input.replace(/<(input|select)/, "<$1 disabled");
-        return (
-          '<div class="config-field"><div><div class="cf-label">' + esc(desc) +
-          (locked ? ' <span class="cf-desc">（安全键 · 只读）</span>' : "") + "</div>" +
-          (hint ? '<div class="cf-desc">' + esc(hint) + "</div>" : "") +
-          '<div class="cf-desc mono" style="opacity:.7;margin-top:4px">' + esc(key) + "</div></div>" +
-          '<div class="cf-input">' + input + "</div></div>"
-        );
-      })
-      .join("");
+          const item = items[key] || {};
+          const value = moduleValues[key] === undefined ? item.default : moduleValues[key];
+          const desc = compact(item.description) || key;
+          const hint = compact(item.hint);
+          const locked = isProtectedConfigKey(guard, moduleId, key);
+          const choiceMap = CONFIG_CHOICE_CARDS[moduleId + "." + key] || null;
+          const optionList = fieldOptions(item);
+          const optionLabelMap = CONFIG_OPTION_LABELS[moduleId + "." + key] || null;
+          const isChoiceField = Boolean(choiceMap && optionList && optionList.length);
+          let input;
+          if (isChoiceField) {
+            input = renderChoiceCards(key, optionList, value, choiceMap, locked);
+          } else if (Array.isArray(item.options) && item.options.length) {
+            input =
+              '<select id="cfg_' + esc(key) + '">' +
+              item.options
+                .map((opt) => {
+                  const text = (optionLabelMap && optionLabelMap[String(opt)]) || String(opt);
+                  return '<option value="' + esc(opt) + '"' + (String(value) === String(opt) ? " selected" : "") + ">" + esc(text) + "</option>";
+                })
+                .join("") +
+              "</select>";
+          } else if (Array.isArray(item.enum) && item.enum.length) {
+            input =
+              '<select id="cfg_' + esc(key) + '">' +
+              item.enum
+                .map((opt) => {
+                  const text = (optionLabelMap && optionLabelMap[String(opt)]) || String(opt);
+                  return '<option value="' + esc(opt) + '"' + (String(value) === String(opt) ? " selected" : "") + ">" + esc(text) + "</option>";
+                })
+                .join("") +
+              "</select>";
+          } else if (item.type === "bool" || item.type === "boolean") {
+            input =
+              '<label class="switch"><input type="checkbox" id="cfg_' + esc(key) + '"' + (value ? " checked" : "") + ' /><span class="switch-track"></span><span>' + (value ? "已启用" : "已关闭") + "</span></label>";
+          } else if (item.type === "int" || item.type === "float" || item.type === "number") {
+            input = '<input type="number" id="cfg_' + esc(key) + '" value="' + esc(value === undefined || value === null ? "" : value) + '" step="' + (item.type === "float" ? "0.01" : "1") + '" />';
+          } else if (item.type === "list" || Array.isArray(value)) {
+            input = '<input type="text" id="cfg_' + esc(key) + '" value="' + esc(Array.isArray(value) ? value.join(",") : compact(value)) + '" />';
+          } else {
+            input = '<input type="text" id="cfg_' + esc(key) + '" value="' + esc(value === undefined || value === null ? "" : value) + '" />';
+          }
+          if (locked && !isChoiceField) input = input.replace(/<(input|select)/, "<$1 disabled");
+          return (
+            '<div class="config-field' + (isChoiceField ? " is-choice-field" : "") + '" data-config-field="' + esc(key) + '"><div><div class="cf-label">' + esc(desc) +
+            (locked ? ' <span class="cf-desc">（安全键 · 只读）</span>' : "") + "</div>" +
+            (hint ? '<div class="cf-desc">' + esc(hint) + "</div>" : "") +
+            '<div class="cf-desc mono" style="opacity:.66;margin-top:4px">' + esc(key) + "</div></div>" +
+            '<div class="cf-input">' + input + "</div></div>"
+          );
+        })
+        .join("");
     const fields = renderFields(commonKeys);
     const advancedFields = renderFields(advancedKeys);
 
     return (
       '<div class="config-layout">' +
-      '<nav class="config-nav">' + nav + "</nav>" +
-      '<div style="display:grid;gap:14px">' +
+      '<nav class="config-nav" aria-label="配置模块">' + nav + "</nav>" +
+      '<div class="config-main">' +
         card(
-          MODULE_LABELS[moduleId] || moduleId,
-          compact(moduleSchema.description) || moduleId,
+          moduleLabel(moduleId, moduleSchema),
+          moduleSubtitle(moduleId, moduleSchema),
           '<form id="configForm" class="config-form">' +
   (fields || (advancedFields ? "" : emptyState("该模块没有可配置项", ""))) +
   (advancedFields
-    ? '<details class="config-advanced"><summary>高级项（' + advancedKeys.length + " 个）· 一般不用改</summary>" + advancedFields + "</details>"
+    ? '<details class="config-advanced"><summary>高级项（' + advancedKeys.length + ' 个）· 一般不用改</summary><div class="config-advanced-body"><div class="config-advanced-inner">' + advancedFields + "</div></div></details>"
     : "") +
   "</form>",
-          '<button class="btn is-primary is-sm" type="button" id="configSaveBtn">保存本模块</button>'
+          '<button class="btn is-primary is-sm" type="button" id="configSaveBtn">保存本模块</button>',
+          "config-card"
         ) +
-        (moduleSchema.hint ? '<p class="section-note">' + esc(moduleSchema.hint) + "</p>" : "") +
       "</div>" +
       "</div>"
     );
@@ -3858,7 +4756,40 @@ defineView("config", {
     $$("[data-module]", node).forEach((button) => {
       button.addEventListener("click", () => {
         state.configModule = button.dataset.module;
-        go("config");
+        go("config", { useCachedSchema: true });
+      });
+    });
+
+    $$("[data-open-config-search]", node).forEach((button) => {
+      button.addEventListener("click", () => openConfigSearch());
+    });
+
+    $$(".cfg-choice-group", node).forEach((group) => {
+      const key = group.dataset.choiceGroup;
+      const hiddenInput = $("#cfg_" + key, group);
+      const cards = $$(".cfg-choice-card", group);
+      const pick = (cardEl, shouldFocus) => {
+        if (!cardEl || cardEl.disabled) return;
+        const val = cardEl.dataset.choiceVal;
+        if (hiddenInput) hiddenInput.value = val;
+        cards.forEach((btn) => {
+          const isSel = btn === cardEl;
+          btn.classList.toggle("is-active", isSel);
+          btn.setAttribute("aria-checked", isSel ? "true" : "false");
+        });
+        if (shouldFocus && typeof cardEl.focus === "function") cardEl.focus();
+      };
+      cards.forEach((btn, idx) => {
+        btn.addEventListener("click", () => pick(btn, false));
+        btn.addEventListener("keydown", (event) => {
+          if (event.key === "ArrowRight" || event.key === "ArrowDown") {
+            event.preventDefault();
+            pick(cards[(idx + 1) % cards.length], true);
+          } else if (event.key === "ArrowLeft" || event.key === "ArrowUp") {
+            event.preventDefault();
+            pick(cards[(idx - 1 + cards.length) % cards.length], true);
+          }
+        });
       });
     });
 
@@ -3876,18 +4807,24 @@ defineView("config", {
           if (!el) return;
           if (el.type === "checkbox") values[key] = el.checked;
           else if (el.type === "number") values[key] = el.value === "" ? null : Number(el.value);
-          else if (Array.isArray(item.options)) values[key] = el.value;
+          else if (Array.isArray(item.options) || Array.isArray(item.enum)) values[key] = el.value;
           else if (item.type === "list" || Array.isArray(items[key].default)) {
             values[key] = el.value.trim() === "" ? [] : el.value.split(",").map((v) => v.trim());
           } else values[key] = el.value;
         });
         await withBusy("正在保存…", async () => {
-          await apiPost("/config/module/update", { module: moduleId, values });
-          toast("已保存 " + (MODULE_LABELS[moduleId] || moduleId), "ok");
+          const saved = await apiPost("/config/module/update", { module: moduleId, values });
+          if (state.configSchema && state.configSchema.values) {
+            state.configSchema.values[moduleId] =
+              saved && saved.values && typeof saved.values === "object"
+                ? saved.values
+                : Object.assign({}, state.configSchema.values[moduleId] || {}, values);
+          }
+          toast("已保存 " + moduleLabel(moduleId, schema[moduleId]), "ok");
           invalidatePool();
           // 配色改完当场生效，不用刷新页面——不然用户会以为这项又没生效
           if (moduleId === "appearance") syncPalette();
-          go("config");
+          await go("config");
         });
       });
     }
@@ -3898,49 +4835,1290 @@ defineView("config", {
         if (label) label.textContent = input.checked ? "已启用" : "已关闭";
       });
     });
+
+    bindSmoothDetails(node);
+
+    const activeNav = $(".config-nav button.is-active", node);
+    if (activeNav && typeof activeNav.scrollIntoView === "function") {
+      try { activeNav.scrollIntoView({ block: "nearest" }); } catch (error) { /* 忽略 */ }
+    }
+    applyPendingConfigFocus(node);
   },
 });
+
+function bindSmoothDetails(rootNode) {
+  $$("details.config-advanced", rootNode).forEach((details) => {
+    const summary = details.querySelector(":scope > summary") || details.querySelector("summary");
+    const body = details.querySelector(":scope > .config-advanced-body") || details.querySelector(".config-advanced-body");
+    if (!summary || !body) return;
+    let animTimer = 0;
+    let animToken = 0;
+
+    const clearInline = () => {
+      body.style.height = "";
+      body.style.opacity = "";
+      body.style.overflow = "";
+      body.style.transition = "";
+      details.classList.remove("is-animating", "is-closing");
+    };
+
+    details.__cancelSmoothAnim = () => {
+      animToken += 1;
+      window.clearTimeout(animTimer);
+      animTimer = 0;
+      clearInline();
+    };
+
+    const renderedHeight = () => {
+      const rect = typeof body.getBoundingClientRect === "function" ? body.getBoundingClientRect() : null;
+      const h = rect && Number.isFinite(rect.height) ? rect.height : Number(body.offsetHeight);
+      return Number.isFinite(h) && h > 0 ? h : 0;
+    };
+
+    summary.addEventListener("click", (event) => {
+      if (prefersReducedMotion()) return;
+      event.preventDefault();
+      animToken += 1;
+      const token = animToken;
+      window.clearTimeout(animTimer);
+      animTimer = 0;
+
+      const shouldOpen = !details.open || details.classList.contains("is-closing");
+      if (shouldOpen) {
+        const wasOpen = Boolean(details.open);
+        const startHeight = wasOpen ? renderedHeight() : 0;
+        details.open = true;
+        details.classList.remove("is-closing");
+        details.classList.add("is-animating");
+        body.style.transition = "none";
+        body.style.overflow = "hidden";
+        body.style.height = startHeight + "px";
+        if (!wasOpen) body.style.opacity = "0";
+        void body.offsetHeight;
+        const targetHeight = body.scrollHeight;
+        body.style.transition = "height 0.24s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.2s cubic-bezier(0.22, 1, 0.36, 1)";
+        body.style.height = targetHeight + "px";
+        body.style.opacity = "1";
+        animTimer = window.setTimeout(() => {
+          if (token !== animToken) return;
+          animTimer = 0;
+          clearInline();
+        }, 260);
+      } else {
+        const startHeight = renderedHeight() || body.scrollHeight;
+        details.classList.add("is-animating", "is-closing");
+        body.style.transition = "none";
+        body.style.overflow = "hidden";
+        body.style.height = startHeight + "px";
+        body.style.opacity = "1";
+        void body.offsetHeight;
+        body.style.transition = "height 0.18s cubic-bezier(0.4, 0, 1, 1), opacity 0.15s cubic-bezier(0.4, 0, 1, 1)";
+        body.style.height = "0px";
+        body.style.opacity = "0";
+        animTimer = window.setTimeout(() => {
+          if (token !== animToken) return;
+          animTimer = 0;
+          details.open = false;
+          clearInline();
+        }, 190);
+      }
+    });
+  });
+}
+
+/* ============================================================
+   全局配置搜索（Ctrl+K / Cmd+K / / 快捷键 + 侧栏入口）
+   ============================================================ */
+const configSearchState = {
+  open: false,
+  query: "",
+  selectedIndex: 0,
+  loading: false,
+  error: "",
+  schemaRef: null,
+  registryVersion: -1,
+  viewSignature: "",
+  moduleCount: 0,
+  fieldCount: 0,
+  catalog: [],
+  index: null,
+  hits: [],
+  pendingTarget: null,
+  hitTimer: 0,
+  closeTimer: 0,
+  debounceTimer: 0,
+  renderPending: false,
+  composing: false,
+  lastPointerX: null,
+  lastPointerY: null,
+  lastKeyboardNavAt: 0,
+  jumpToken: 0,
+  lastFocus: null,
+  fetchPromise: null,
+  initialized: false,
+};
+
+const CONFIG_SEARCH_QUICK_CHIPS = [
+  "性能调优",
+  "一键瘦身",
+  "向量存储精度",
+  "跨群衔接",
+  "拟人化记忆",
+  "记得这个人",
+  "配色主题",
+  "总结模型",
+  "待复核",
+  "旧版记忆迁移",
+];
+
+// 与 search-engine.js 共用单一性能调优参数别名表
+const PERFORMANCE_TUNING_PARAM_ALIASES =
+  (typeof window !== "undefined" &&
+    window &&
+    window.MemorySearchEngine &&
+    window.MemorySearchEngine.PANEL_PERF_PARAM_ALIASES) ||
+  {};
+
+function mergeSearchAliases(base, extra) {
+  const out = [];
+  const seen = new Set();
+  const sources = [base, extra];
+  for (let s = 0; s < sources.length; s += 1) {
+    const arr = sources[s];
+    if (!Array.isArray(arr)) continue;
+    for (let i = 0; i < arr.length; i += 1) {
+      const val = compact(arr[i]);
+      if (!val) continue;
+      const low = val.toLowerCase();
+      if (seen.has(low)) continue;
+      seen.add(low);
+      out.push(val);
+    }
+  }
+  return out;
+}
+
+function getSharedPanelSearchEntries() {
+  const engine = typeof window !== "undefined" && window ? window.MemorySearchEngine : null;
+  if (engine && typeof engine.getPanelSearchEntries === "function") {
+    return engine.getPanelSearchEntries();
+  }
+  if (engine && Array.isArray(engine.PANEL_NAV_ENTRIES)) {
+    return engine.PANEL_NAV_ENTRIES.slice();
+  }
+  return [];
+}
+
+function getSharedSearchRegistryVersion() {
+  const engine = typeof window !== "undefined" && window ? window.MemorySearchEngine : null;
+  if (engine && typeof engine.getPanelSearchRegistryVersion === "function") {
+    return engine.getPanelSearchRegistryVersion();
+  }
+  return 0;
+}
+
+function collectLiveNavViewSignature() {
+  const navPart = Array.isArray(NAV)
+    ? NAV.map((g) => (g && g.id ? g.id : "") + ":" + (Array.isArray(g && g.views) ? g.views.join(",") : "")).join(";")
+    : "";
+  const viewPart = VIEWS && typeof VIEWS === "object"
+    ? Object.keys(VIEWS)
+        .map((id) => {
+          const vw = VIEWS[id];
+          return id + (vw && vw.hidden ? "!" : "") + ":" + compact(vw && (vw.title || vw.navLabel));
+        })
+        .join("|")
+    : "";
+  return navPart + "##" + viewPart;
+}
+
+function isMacPlatform() {
+  try {
+    const p = (navigator && (navigator.platform || navigator.userAgent)) || "";
+    return /mac|iphone|ipad|ipod/i.test(p);
+  } catch (error) {
+    return false;
+  }
+}
+
+function shortcutBadgeText() {
+  return isMacPlatform() ? "⌘ K" : "Ctrl K";
+}
+
+function isEditableElement(target) {
+  if (!target || typeof target !== "object") return false;
+  const tag = String(target.tagName || "").toUpperCase();
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+  if (target.isContentEditable) return true;
+  return false;
+}
+
+function isImeComposing(event, composingFlag) {
+  return Boolean(composingFlag || (event && (event.isComposing || event.keyCode === 229)));
+}
+
+function stopEventPropagation(event, immediate) {
+  if (!event) return;
+  if (typeof event.stopPropagation === "function") event.stopPropagation();
+  if (immediate && typeof event.stopImmediatePropagation === "function") event.stopImmediatePropagation();
+}
+
+function buildConfigSearchCatalog(data) {
+  const schema = (data && data.schema) || {};
+  const guard = protectedConfigSets(data);
+  const engine = typeof window !== "undefined" && window ? window.MemorySearchEngine : null;
+  const commonCache = new Map();
+  const isCommonField = (moduleId, fieldKey, itemsObj) => {
+    let set = commonCache.get(moduleId);
+    if (!set) {
+      set = new Set(orderedCommonKeys(moduleId, itemsObj || {}));
+      commonCache.set(moduleId, set);
+    }
+    return set.has(fieldKey);
+  };
+
+  let catalog;
+  let moduleCount;
+  let fieldCount;
+  let viewEntryMap;
+  let extraEntryMap;
+
+  if (engine && typeof engine.buildUnifiedSearchCatalog === "function") {
+    const unified = engine.buildUnifiedSearchCatalog({
+      schema,
+      moduleLabels: MODULE_LABELS,
+      perfParamAliases: PERFORMANCE_TUNING_PARAM_ALIASES,
+      optionLabels: CONFIG_OPTION_LABELS,
+      choiceCards: CONFIG_CHOICE_CARDS,
+      isCommonField,
+      isLockedField: (moduleId, fieldKey) => isProtectedConfigKey(guard, moduleId, fieldKey),
+      sharedEntries: getSharedPanelSearchEntries(),
+      includeSharedInCatalog: false,
+    });
+    catalog = unified.catalog;
+    moduleCount = unified.moduleCount;
+    fieldCount = unified.fieldCount;
+    viewEntryMap = unified.viewEntryMap;
+    extraEntryMap = unified.extraEntryMap;
+  } else {
+    catalog = [];
+    const moduleIds = Object.keys(schema);
+    moduleCount = moduleIds.length;
+    fieldCount = 0;
+    viewEntryMap = new Map();
+    extraEntryMap = new Map();
+    for (let m = 0; m < moduleIds.length; m += 1) {
+      const moduleId = moduleIds[m];
+      const modSchema = schema[moduleId] || {};
+      const modLabel = moduleLabel(moduleId, modSchema);
+      const items = modSchema.items || {};
+      const fieldKeys = Object.keys(items);
+      catalog.push({
+        kind: "module",
+        moduleId,
+        moduleLabel: modLabel,
+        fieldKey: "",
+        title: modLabel,
+        group: "模块配置",
+        desc: moduleSubtitle(moduleId, modSchema) || ("包含 " + fieldKeys.length + " 个配置项"),
+        key: moduleId,
+        aliases: [moduleId],
+        fieldCount: fieldKeys.length,
+        isAdvanced: false,
+        locked: false,
+        priority: 22,
+      });
+      for (let f = 0; f < fieldKeys.length; f += 1) {
+        const fieldKey = fieldKeys[f];
+        const item = items[fieldKey] || {};
+        fieldCount += 1;
+        const fullKey = moduleId + "." + fieldKey;
+        catalog.push({
+          kind: "field",
+          moduleId,
+          moduleLabel: modLabel,
+          fieldKey,
+          perfParamKey: PERFORMANCE_TUNING_PARAM_ALIASES[fullKey] ? fullKey : "",
+          title: compact(item.description) || fieldKey,
+          group: modLabel,
+          desc: compact(item.hint),
+          key: fullKey,
+          aliases: [moduleId, fieldKey, fullKey],
+          isAdvanced: !isCommonField(moduleId, fieldKey, items),
+          locked: isProtectedConfigKey(guard, moduleId, fieldKey),
+          priority: 12,
+        });
+      }
+    }
+  }
+
+  // 2) 自动收割全部已注册的侧栏 NAV、defineView(VIEWS) 以及侧栏 DOM 视图（含 config 及任意新增扩展视图）
+  //    确保即便未来新功能未手工写进注册表，在控制台 Ctrl+K 中也 100% 立即可搜。
+  function upsertLiveViewEntry(viewId, groupLabel, viewObj, domLabel) {
+    const vid = compact(viewId);
+    if (!vid) return;
+    if (viewObj && viewObj.hidden) {
+      viewEntryMap.delete(vid);
+      return;
+    }
+    const liveTitle = compact(viewObj && (viewObj.title || viewObj.navLabel)) || compact(domLabel);
+    const liveDesc = compact(viewObj && viewObj.hint);
+    const liveGroup = groupLabel ? "面板视图 · " + groupLabel : "";
+    const liveAliases = mergeSearchAliases(
+      [
+        groupLabel || "",
+        compact(viewObj && viewObj.navLabel),
+        compact(viewObj && viewObj.title),
+        compact(viewObj && viewObj.eyebrow),
+        compact(domLabel),
+        vid,
+      ],
+      (Array.isArray(viewObj && viewObj.aliases) ? viewObj.aliases : []).concat(
+        Array.isArray(viewObj && viewObj.searchAliases) ? viewObj.searchAliases : []
+      )
+    );
+
+    if (viewEntryMap.has(vid)) {
+      const existing = viewEntryMap.get(vid);
+      if (liveTitle) existing.title = liveTitle;
+      if (liveDesc) existing.desc = liveDesc;
+      if (liveGroup) {
+        existing.group = liveGroup;
+        existing.moduleLabel = groupLabel;
+      }
+      existing.aliases = mergeSearchAliases(existing.aliases, liveAliases);
+    } else {
+      viewEntryMap.set(vid, {
+        kind: "view",
+        href: "",
+        viewId: vid,
+        focusTarget: "",
+        queryParams: null,
+        moduleId: "",
+        moduleLabel: groupLabel || "面板视图",
+        fieldKey: "",
+        title: liveTitle || vid,
+        group: liveGroup || "面板视图",
+        desc: liveDesc,
+        key: vid,
+        aliases: liveAliases,
+        isAdvanced: false,
+        locked: false,
+        priority: -4,
+      });
+    }
+
+    if (viewObj && Array.isArray(viewObj.searchEntries)) {
+      for (let e = 0; e < viewObj.searchEntries.length; e += 1) {
+        const sub = viewObj.searchEntries[e];
+        if (!sub || !sub.title) continue;
+        const subKind = sub.kind || "action";
+        const subKey = compact(sub.key) || vid + "." + e;
+        extraEntryMap.set(subKind + ":" + subKey, {
+          kind: subKind,
+          href: sub.href || "",
+          viewId: compact(sub.viewId || sub.view) || vid,
+          focusTarget: compact(sub.focusTarget || sub.focus),
+          queryParams: sub.queryParams && typeof sub.queryParams === "object" ? Object.assign({}, sub.queryParams) : null,
+          moduleId: "",
+          moduleLabel: sub.group || (groupLabel ? "快捷入口 · " + groupLabel : "快捷入口"),
+          fieldKey: "",
+          title: sub.title,
+          group: sub.group || (groupLabel ? "快捷入口 · " + groupLabel : "快捷入口"),
+          desc: compact(sub.desc || sub.hint),
+          key: subKey,
+          aliases: mergeSearchAliases(Array.isArray(sub.aliases) ? sub.aliases : [], [vid]),
+          isAdvanced: false,
+          locked: false,
+          priority: sub.priority != null ? sub.priority : 10,
+        });
+      }
+    }
+  }
+
+  const navGroupByView = new Map();
+  if (Array.isArray(NAV)) {
+    for (let g = 0; g < NAV.length; g += 1) {
+      const group = NAV[g];
+      if (!group || !Array.isArray(group.views)) continue;
+      for (let v = 0; v < group.views.length; v += 1) {
+        const viewId = group.views[v];
+        navGroupByView.set(viewId, group.label || "");
+        upsertLiveViewEntry(viewId, group.label || "", VIEWS[viewId], "");
+      }
+    }
+  }
+
+  if (VIEWS && typeof VIEWS === "object") {
+    const definedIds = Object.keys(VIEWS);
+    for (let i = 0; i < definedIds.length; i += 1) {
+      const viewId = definedIds[i];
+      if (!navGroupByView.has(viewId)) {
+        upsertLiveViewEntry(viewId, "", VIEWS[viewId], "");
+      }
+    }
+  }
+
+  if (typeof document !== "undefined" && document && typeof document.querySelectorAll === "function") {
+    try {
+      const domNavItems = document.querySelectorAll("#railNav [data-view], #railNav [data-v], .nav-item[data-v], .nav-sub[data-v]");
+      for (let i = 0; i < domNavItems.length; i += 1) {
+        const node = domNavItems[i];
+        if (!node) continue;
+        const vid = compact(
+          (node.dataset && (node.dataset.view || node.dataset.v)) ||
+            (typeof node.getAttribute === "function" && (node.getAttribute("data-view") || node.getAttribute("data-v")))
+        );
+        if (!vid || viewEntryMap.has(vid)) continue;
+        const label = compact(
+          node.textContent || (typeof node.getAttribute === "function" && node.getAttribute("title"))
+        );
+        upsertLiveViewEntry(vid, navGroupByView.get(vid) || "", VIEWS[vid], label);
+      }
+    } catch (error) { /* 忽略精简 DOM 环境 */ }
+  }
+
+  extraEntryMap.forEach((item) => catalog.push(item));
+  viewEntryMap.forEach((item) => catalog.push(item));
+
+  return { catalog, moduleCount, fieldCount };
+}
+
+function ensureConfigSearchIndex() {
+  const data = state.configSchema;
+  const hasSchema = Boolean(data && data.schema);
+  const schemaMarker = hasSchema ? data : "__static_only__";
+  const regVersion = getSharedSearchRegistryVersion();
+  const viewSig = collectLiveNavViewSignature();
+  if (
+    configSearchState.schemaRef === schemaMarker &&
+    configSearchState.registryVersion === regVersion &&
+    configSearchState.viewSignature === viewSig &&
+    configSearchState.index
+  ) {
+    return configSearchState.index;
+  }
+  const built = buildConfigSearchCatalog(hasSchema ? data : { schema: {} });
+  configSearchState.schemaRef = schemaMarker;
+  configSearchState.registryVersion = regVersion;
+  configSearchState.viewSignature = viewSig;
+  configSearchState.catalog = built.catalog;
+  configSearchState.moduleCount = built.moduleCount;
+  configSearchState.fieldCount = built.fieldCount;
+  const engine = window.MemorySearchEngine;
+  if (engine && typeof engine.prepare === "function") {
+    configSearchState.index = engine.prepare(built.catalog, {
+      getTitle: (it) => it.title,
+      getDesc: (it) => it.desc,
+      getKey: (it) => it.key,
+      getGroup: (it) => it.group,
+      getAliases: (it) => it.aliases,
+      getPriority: (it) => it.priority,
+    });
+  } else {
+    configSearchState.index = { fallback: true, items: built.catalog };
+  }
+  return configSearchState.index;
+}
+
+function runConfigSearchQuery(rawQuery) {
+  const query = compact(rawQuery);
+  const index = ensureConfigSearchIndex();
+  if (!query || !index) return [];
+  const engine = window.MemorySearchEngine;
+  if (engine && typeof engine.search === "function" && !index.fallback) {
+    return engine.search(index, query, { limit: 36 });
+  }
+  const lower = query.toLowerCase();
+  return (index.items || [])
+    .filter((it) => {
+      const hay = [it.group, it.title, it.key, it.desc].concat(it.aliases || []).join(" ").toLowerCase();
+      return hay.includes(lower);
+    })
+    .slice(0, 36)
+    .map((item) => ({ item, score: 100, matchKind: "exact", reason: "", matchedAlias: "", matchedTerms: [query] }));
+}
+
+function highlightConfigText(text, matchedTerms) {
+  const engine = window.MemorySearchEngine;
+  if (engine && typeof engine.highlight === "function") {
+    return engine.highlight(text, matchedTerms, { markClass: "cfg-search-mark" });
+  }
+  return esc(text);
+}
+
+async function ensureConfigSchemaLoaded() {
+  if (state.configSchema && state.configSchema.schema) return state.configSchema;
+  if (!configSearchState.fetchPromise) {
+    configSearchState.loading = true;
+    configSearchState.error = "";
+    renderConfigSearchResults();
+    configSearchState.fetchPromise = apiGet("/config/schema")
+      .then((result) => {
+        state.configSchema = result;
+        configSearchState.error = "";
+        return result;
+      })
+      .catch((error) => {
+        configSearchState.error = (error && error.message) || "配置索引加载失败";
+        return null;
+      })
+      .finally(() => {
+        configSearchState.loading = false;
+        configSearchState.fetchPromise = null;
+        if (configSearchState.open) renderConfigSearchResults();
+      });
+  }
+  return configSearchState.fetchPromise;
+}
+
+function scheduleConfigSearchRender(delayMs) {
+  window.clearTimeout(configSearchState.debounceTimer);
+  configSearchState.debounceTimer = 0;
+  configSearchState.renderPending = true;
+  const ms = Number.isFinite(delayMs) ? Math.max(0, delayMs) : 90;
+  if (ms === 0) {
+    configSearchState.renderPending = false;
+    renderConfigSearchResults();
+    return;
+  }
+  configSearchState.debounceTimer = window.setTimeout(() => {
+    configSearchState.debounceTimer = 0;
+    configSearchState.renderPending = false;
+    if (configSearchState.open) renderConfigSearchResults();
+  }, ms);
+}
+
+function flushConfigSearchRender() {
+  if (!configSearchState.renderPending && !configSearchState.debounceTimer) return;
+  window.clearTimeout(configSearchState.debounceTimer);
+  configSearchState.debounceTimer = 0;
+  configSearchState.renderPending = false;
+  renderConfigSearchResults();
+}
+
+function ensureConfigSearchModal() {
+  let modal = $("#configSearchModal");
+  if (modal) return modal;
+  modal = document.createElement("div");
+  modal.id = "configSearchModal";
+  modal.className = "cfg-search-overlay";
+  modal.hidden = true;
+  modal.innerHTML =
+    '<div class="cfg-search-dialog" role="dialog" aria-modal="true" aria-labelledby="cfgSearchTitle">' +
+      '<div class="cfg-search-head">' +
+        '<span class="cfg-search-icon" aria-hidden="true">' +
+          '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">' +
+            '<circle cx="7.2" cy="7.2" r="4.5"/><path d="M10.6 10.6L14 14"/>' +
+          "</svg>" +
+        "</span>" +
+        '<input id="configSearchInput" class="cfg-search-input" type="search" role="combobox" aria-autocomplete="list" aria-expanded="true" aria-controls="configSearchBody" placeholder="搜索全部配置项：中文、简称、拼音、英文键或别名（如 向量精度 / xljd / float16 / 跨群）" autocomplete="off" spellcheck="false" aria-label="全局配置搜索" />' +
+        '<button type="button" class="cfg-search-clear" id="configSearchClear" aria-label="清空搜索" hidden>×</button>' +
+        '<span class="cfg-search-count" id="configSearchCount"></span>' +
+        '<button type="button" class="cfg-search-esc" id="configSearchClose" aria-label="关闭配置搜索">Esc</button>' +
+      "</div>" +
+      '<span id="cfgSearchTitle" class="sr-only">全局配置搜索</span>' +
+      '<div class="cfg-search-body" id="configSearchBody" role="listbox" aria-label="配置搜索结果"></div>' +
+      '<div class="cfg-search-foot">' +
+        '<span><kbd>↑</kbd><kbd>↓</kbd> 选择</span>' +
+        '<span><kbd>Enter</kbd> 直达并定位</span>' +
+        '<span><kbd>Esc</kbd> 关闭</span>' +
+        '<span class="cfg-search-foot-right">支持同义词 · 拼音首字母 · 错字容错</span>' +
+      "</div>" +
+    "</div>";
+
+  modal.addEventListener("click", (event) => {
+    if (event.target === modal) {
+      closeConfigSearch();
+      return;
+    }
+    const chip = event.target.closest("[data-search-chip]");
+    if (chip) {
+      const input = $("#configSearchInput", modal);
+      if (input) {
+        input.value = chip.dataset.searchChip || "";
+        configSearchState.query = input.value;
+        configSearchState.selectedIndex = 0;
+        scheduleConfigSearchRender(0);
+        input.focus();
+      }
+      return;
+    }
+    const retry = event.target.closest("[data-search-retry]");
+    if (retry) {
+      ensureConfigSchemaLoaded();
+      return;
+    }
+    const row = event.target.closest("[data-search-hit]");
+    if (row) {
+      const idx = Number(row.dataset.searchHit);
+      if (Number.isFinite(idx) && configSearchState.hits[idx]) {
+        activateConfigSearchHit(configSearchState.hits[idx]);
+      }
+      return;
+    }
+    const modBtn = event.target.closest("[data-search-module]");
+    if (modBtn) {
+      activateConfigSearchHit({ item: { kind: "module", moduleId: modBtn.dataset.searchModule } });
+    }
+  });
+
+  modal.addEventListener("mousemove", (event) => {
+    const cx = Number(event.clientX);
+    const cy = Number(event.clientY);
+    if (
+      Number.isFinite(cx) &&
+      Number.isFinite(cy) &&
+      cx === configSearchState.lastPointerX &&
+      cy === configSearchState.lastPointerY
+    ) {
+      return;
+    }
+    if (Number.isFinite(cx) && Number.isFinite(cy)) {
+      configSearchState.lastPointerX = cx;
+      configSearchState.lastPointerY = cy;
+    }
+    if (Date.now() - configSearchState.lastKeyboardNavAt < 180) return;
+    const row = event.target.closest("[data-search-hit]");
+    if (!row) return;
+    const idx = Number(row.dataset.searchHit);
+    if (Number.isFinite(idx) && idx !== configSearchState.selectedIndex) {
+      configSearchState.selectedIndex = idx;
+      syncConfigSearchSelection(modal, false);
+    }
+  });
+
+  const input = $("#configSearchInput", modal);
+  const clearBtn = $("#configSearchClear", modal);
+  const closeBtn = $("#configSearchClose", modal);
+
+  if (input) {
+    input.addEventListener("compositionstart", () => {
+      configSearchState.composing = true;
+      window.clearTimeout(configSearchState.debounceTimer);
+      configSearchState.debounceTimer = 0;
+    });
+
+    input.addEventListener("compositionend", () => {
+      configSearchState.composing = false;
+      configSearchState.query = input.value;
+      configSearchState.selectedIndex = 0;
+      scheduleConfigSearchRender(0);
+    });
+
+    input.addEventListener("input", (event) => {
+      configSearchState.query = input.value;
+      configSearchState.selectedIndex = 0;
+      if (clearBtn) clearBtn.hidden = !input.value;
+      if (isImeComposing(event, configSearchState.composing)) return;
+      scheduleConfigSearchRender(90);
+    });
+
+    input.addEventListener("keydown", (event) => {
+      if (isImeComposing(event, configSearchState.composing)) return;
+      const key = String(event.key || "");
+      if (key === "ArrowDown") {
+        flushConfigSearchRender();
+        if (!configSearchState.hits.length) return;
+        event.preventDefault();
+        stopEventPropagation(event, false);
+        configSearchState.lastKeyboardNavAt = Date.now();
+        configSearchState.selectedIndex = (configSearchState.selectedIndex + 1) % configSearchState.hits.length;
+        syncConfigSearchSelection(modal, true);
+      } else if (key === "ArrowUp") {
+        flushConfigSearchRender();
+        if (!configSearchState.hits.length) return;
+        event.preventDefault();
+        stopEventPropagation(event, false);
+        configSearchState.lastKeyboardNavAt = Date.now();
+        configSearchState.selectedIndex =
+          (configSearchState.selectedIndex - 1 + configSearchState.hits.length) % configSearchState.hits.length;
+        syncConfigSearchSelection(modal, true);
+      } else if (key === "PageDown") {
+        flushConfigSearchRender();
+        if (!configSearchState.hits.length) return;
+        event.preventDefault();
+        stopEventPropagation(event, false);
+        configSearchState.lastKeyboardNavAt = Date.now();
+        configSearchState.selectedIndex = Math.min(configSearchState.hits.length - 1, configSearchState.selectedIndex + 5);
+        syncConfigSearchSelection(modal, true);
+      } else if (key === "PageUp") {
+        flushConfigSearchRender();
+        if (!configSearchState.hits.length) return;
+        event.preventDefault();
+        stopEventPropagation(event, false);
+        configSearchState.lastKeyboardNavAt = Date.now();
+        configSearchState.selectedIndex = Math.max(0, configSearchState.selectedIndex - 5);
+        syncConfigSearchSelection(modal, true);
+      } else if (key === "Home" && (event.ctrlKey || event.metaKey || !input.value)) {
+        flushConfigSearchRender();
+        if (!configSearchState.hits.length) return;
+        event.preventDefault();
+        stopEventPropagation(event, false);
+        configSearchState.lastKeyboardNavAt = Date.now();
+        configSearchState.selectedIndex = 0;
+        syncConfigSearchSelection(modal, true);
+      } else if (key === "End" && (event.ctrlKey || event.metaKey || !input.value)) {
+        flushConfigSearchRender();
+        if (!configSearchState.hits.length) return;
+        event.preventDefault();
+        stopEventPropagation(event, false);
+        configSearchState.lastKeyboardNavAt = Date.now();
+        configSearchState.selectedIndex = configSearchState.hits.length - 1;
+        syncConfigSearchSelection(modal, true);
+      } else if (key === "Enter") {
+        flushConfigSearchRender();
+        const hit = configSearchState.hits[configSearchState.selectedIndex];
+        if (hit) {
+          event.preventDefault();
+          stopEventPropagation(event, false);
+          activateConfigSearchHit(hit);
+        }
+      } else if (key === "Escape") {
+        event.preventDefault();
+        stopEventPropagation(event, true);
+        closeConfigSearch();
+      } else if (key === "ArrowLeft" || key === "ArrowRight" || key === "/") {
+        stopEventPropagation(event, false);
+      }
+    });
+  }
+
+  if (clearBtn) {
+    clearBtn.addEventListener("click", () => {
+      if (input) input.value = "";
+      configSearchState.query = "";
+      configSearchState.selectedIndex = 0;
+      scheduleConfigSearchRender(0);
+      if (input) input.focus();
+    });
+  }
+
+  if (closeBtn) {
+    closeBtn.addEventListener("click", () => closeConfigSearch());
+  }
+
+  document.body.appendChild(modal);
+  return modal;
+}
+
+function syncConfigSearchSelection(modal, shouldScroll) {
+  const rows = $$("[data-search-hit]", modal);
+  const input = $("#configSearchInput", modal);
+  let activeId = "";
+  rows.forEach((row, idx) => {
+    const active = idx === configSearchState.selectedIndex;
+    row.classList.toggle("is-selected", active);
+    row.setAttribute("aria-selected", active ? "true" : "false");
+    if (active) {
+      activeId = row.id || ("cfgSearchOpt-" + idx);
+      if (shouldScroll && typeof row.scrollIntoView === "function") {
+        try { row.scrollIntoView({ block: "nearest" }); } catch (error) { /* 忽略 */ }
+      }
+    }
+  });
+  if (input && typeof input.setAttribute === "function") {
+    if (activeId) input.setAttribute("aria-activedescendant", activeId);
+    else if (typeof input.removeAttribute === "function") input.removeAttribute("aria-activedescendant");
+  }
+}
+
+function renderConfigSearchResults() {
+  const modal = $("#configSearchModal");
+  if (!modal) return;
+  const body = $("#configSearchBody", modal);
+  const countEl = $("#configSearchCount", modal);
+  const clearBtn = $("#configSearchClear", modal);
+  const input = $("#configSearchInput", modal);
+  const query = compact(configSearchState.query);
+  if (clearBtn) clearBtn.hidden = !configSearchState.query;
+
+  ensureConfigSearchIndex();
+  const hasSchema = Boolean(state.configSchema && state.configSchema.schema);
+  const statusBanner =
+    !hasSchema && configSearchState.loading
+      ? '<div class="cfg-search-status-banner" role="status"><span>正在后台载入模块配置项… 快捷入口与面板视图已可直接搜索</span></div>'
+      : !hasSchema && configSearchState.error
+      ? '<div class="cfg-search-status-banner is-error" role="status"><span>模块配置暂未就绪（' + esc(configSearchState.error) + '），仍可搜索快捷入口与面板视图</span><button type="button" class="btn is-sm" data-search-retry>重试加载</button></div>'
+      : "";
+
+  if (!query) {
+    configSearchState.hits = [];
+    if (input && typeof input.removeAttribute === "function") {
+      input.removeAttribute("aria-activedescendant");
+    }
+    if (countEl) {
+      if (hasSchema) {
+        countEl.textContent = configSearchState.moduleCount + " 模块 · " + configSearchState.fieldCount + " 项";
+      } else if (configSearchState.loading) {
+        countEl.textContent = "快捷入口可用 · 索引中…";
+      } else {
+        countEl.textContent = "快捷入口 · " + configSearchState.catalog.length + " 项";
+      }
+    }
+    const chipsHtml = CONFIG_SEARCH_QUICK_CHIPS
+      .map((label) => '<button type="button" class="cfg-search-chip" data-search-chip="' + esc(label) + '">' + esc(label) + "</button>")
+      .join("");
+    const schema = (state.configSchema && state.configSchema.schema) || {};
+    const featuredIds = [
+      "retrieval_advanced",
+      "conversation_memory_advanced",
+      "memory_humanization",
+      "persona_memory",
+      "appearance",
+      "memory_summary",
+      "identity",
+      "livingmemory_migration",
+    ].filter((id) => Object.prototype.hasOwnProperty.call(schema, id));
+    const modGrid = featuredIds
+      .map((id) => {
+        const mod = schema[id] || {};
+        const count = Object.keys(mod.items || {}).length;
+        return (
+          '<button type="button" class="cfg-search-modcard" data-search-module="' + esc(id) + '">' +
+          '<b>' + esc(moduleLabel(id, mod)) + "</b>" +
+          '<em>' + count + " 项</em>" +
+          '<span>' + esc(clip(moduleSubtitle(id, mod) || "点击进入该模块配置", 36)) + "</span>" +
+          "</button>"
+        );
+      })
+      .join("");
+    body.innerHTML =
+      statusBanner +
+      '<div class="cfg-search-welcome">' +
+        '<div class="cfg-search-sec-label">快捷直达</div>' +
+        '<div class="cfg-search-chips">' + chipsHtml + "</div>" +
+        (modGrid ? '<div class="cfg-search-sec-label" style="margin-top:14px">常用配置模块</div><div class="cfg-search-modgrid">' + modGrid + "</div>" : "") +
+      "</div>";
+    return;
+  }
+
+  const hits = runConfigSearchQuery(query);
+  configSearchState.hits = hits;
+  if (configSearchState.selectedIndex >= hits.length) configSearchState.selectedIndex = 0;
+  if (countEl) countEl.textContent = "命中 " + hits.length + " 项";
+
+  if (!hits.length) {
+    if (input && typeof input.removeAttribute === "function") {
+      input.removeAttribute("aria-activedescendant");
+    }
+    const chipsHtml = CONFIG_SEARCH_QUICK_CHIPS.slice(0, 5)
+      .map((label) => '<button type="button" class="cfg-search-chip" data-search-chip="' + esc(label) + '">' + esc(label) + "</button>")
+      .join("");
+    body.innerHTML =
+      statusBanner +
+      '<div class="cfg-search-empty">' +
+        '<b>未找到与「' + esc(query) + '」匹配的配置</b>' +
+        "<span>可以尝试简称、同义词（如 省内存 / 小黑屋 / 跨群）、拼音首字母（如 xljd / nrh）或英文键名</span>" +
+        '<div class="cfg-search-chips" style="justify-content:center;margin-top:12px">' + chipsHtml + "</div>" +
+      "</div>";
+    return;
+  }
+
+  body.innerHTML =
+    statusBanner +
+    hits
+      .map((hit, idx) => {
+        const it = hit.item;
+        const selected = idx === configSearchState.selectedIndex;
+        const tags = [];
+        if (hit.matchKind === "alias" && hit.reason) {
+          tags.push('<span class="cfg-search-tag is-alias">' + esc(hit.reason) + "</span>");
+        } else if (hit.matchKind === "pinyin") {
+          tags.push('<span class="cfg-search-tag is-pinyin">拼音</span>');
+        } else if (hit.matchKind === "fuzzy") {
+          tags.push('<span class="cfg-search-tag is-fuzzy">容错</span>');
+        }
+        if (it.kind === "module") {
+          tags.push('<span class="cfg-search-tag is-mod">模块 · ' + esc(it.fieldCount) + " 项</span>");
+        } else if (it.kind === "page") {
+          tags.push('<span class="cfg-search-tag is-mod">页面</span>');
+        } else if (it.kind === "action") {
+          tags.push('<span class="cfg-search-tag is-mod">直达</span>');
+        } else if (it.kind === "view") {
+          tags.push('<span class="cfg-search-tag is-mod">视图</span>');
+        } else {
+          if (it.perfParamKey) tags.push('<span class="cfg-search-tag is-perf">性能调优</span>');
+          else if (it.isAdvanced) tags.push('<span class="cfg-search-tag is-adv">高级项</span>');
+          if (it.locked) tags.push('<span class="cfg-search-tag is-lock">只读</span>');
+        }
+
+        const crumb =
+          it.kind === "field"
+            ? '<span class="cfg-search-mod">' + highlightConfigText(it.moduleLabel, hit.matchedTerms) + "</span>" +
+              '<span class="cfg-search-sep" aria-hidden="true">›</span>' +
+              '<strong class="cfg-search-title">' + highlightConfigText(it.title, hit.matchedTerms) + "</strong>"
+            : '<span class="cfg-search-mod">' + esc(it.group) + "</span>" +
+              '<span class="cfg-search-sep" aria-hidden="true">›</span>' +
+              '<strong class="cfg-search-title">' + highlightConfigText(it.title, hit.matchedTerms) + "</strong>";
+
+        return (
+          '<button type="button" id="cfgSearchOpt-' + idx + '" class="cfg-search-item' + (selected ? " is-selected" : "") + '"' +
+          ' role="option" aria-selected="' + (selected ? "true" : "false") + '"' +
+          ' data-search-hit="' + idx + '">' +
+          '<div class="cfg-search-row-top">' +
+            '<div class="cfg-search-crumb">' + crumb + "</div>" +
+            (tags.length ? '<div class="cfg-search-tags">' + tags.join("") + "</div>" : "") +
+          "</div>" +
+          (it.desc ? '<div class="cfg-search-desc">' + highlightConfigText(it.desc, hit.matchedTerms) + "</div>" : "") +
+          '<div class="cfg-search-key mono">' + highlightConfigText(it.key, hit.matchedTerms) + "</div>" +
+          "</button>"
+        );
+      })
+      .join("");
+
+  if (input && typeof input.setAttribute === "function") {
+    input.setAttribute("aria-activedescendant", "cfgSearchOpt-" + configSearchState.selectedIndex);
+  }
+}
+
+function openConfigSearch(initialQuery) {
+  const modal = ensureConfigSearchModal();
+  window.clearTimeout(configSearchState.closeTimer);
+  configSearchState.closeTimer = 0;
+  window.clearTimeout(configSearchState.debounceTimer);
+  configSearchState.debounceTimer = 0;
+  configSearchState.renderPending = false;
+  configSearchState.composing = false;
+  configSearchState.lastPointerX = null;
+  configSearchState.lastPointerY = null;
+  configSearchState.lastKeyboardNavAt = 0;
+  if (!configSearchState.open) {
+    configSearchState.lastFocus = document.activeElement;
+  }
+  configSearchState.open = true;
+  modal.hidden = false;
+  if (prefersReducedMotion()) {
+    modal.classList.add("is-open");
+  } else {
+    void modal.offsetWidth;
+    requestAnimationFrame(() => {
+      if (configSearchState.open) modal.classList.add("is-open");
+    });
+  }
+  const input = $("#configSearchInput", modal);
+  if (typeof initialQuery === "string") {
+    configSearchState.query = initialQuery;
+    if (input) input.value = initialQuery;
+  } else if (input) {
+    input.value = configSearchState.query;
+  }
+  if (input && typeof input.setAttribute === "function") {
+    input.setAttribute("aria-expanded", "true");
+  }
+  configSearchState.selectedIndex = 0;
+  renderConfigSearchResults();
+  if (!state.configSchema || !state.configSchema.schema) {
+    ensureConfigSchemaLoaded();
+  }
+  if (input) {
+    input.focus();
+    if (input.value) input.select();
+  }
+}
+
+function closeConfigSearch(options) {
+  const modal = $("#configSearchModal");
+  if (!modal || !configSearchState.open) return;
+  configSearchState.open = false;
+  configSearchState.composing = false;
+  window.clearTimeout(configSearchState.debounceTimer);
+  configSearchState.debounceTimer = 0;
+  configSearchState.renderPending = false;
+  window.clearTimeout(configSearchState.closeTimer);
+  configSearchState.closeTimer = 0;
+  modal.classList.remove("is-open");
+  const input = $("#configSearchInput", modal);
+  if (input && typeof input.setAttribute === "function") {
+    input.setAttribute("aria-expanded", "false");
+  }
+  if (prefersReducedMotion() || (options && options.immediate)) {
+    modal.hidden = true;
+  } else {
+    configSearchState.closeTimer = window.setTimeout(() => {
+      configSearchState.closeTimer = 0;
+      if (!configSearchState.open) modal.hidden = true;
+    }, 180);
+  }
+  if (!options || options.restoreFocus !== false) {
+    const prev = configSearchState.lastFocus;
+    configSearchState.lastFocus = null;
+    if (prev && typeof prev.focus === "function" && document.contains(prev)) {
+      try { prev.focus({ preventScroll: true }); } catch (error) { /* 忽略 */ }
+    }
+  } else {
+    configSearchState.lastFocus = null;
+  }
+}
+
+async function activateConfigSearchHit(hit) {
+  const item = hit && hit.item;
+  if (!item) return;
+  configSearchState.jumpToken += 1;
+  closeConfigSearch({ restoreFocus: false });
+  if (item.kind === "page" && item.href) {
+    const dest = item.href === "./people.html" && typeof peopleHref === "function" ? peopleHref() : item.href;
+    if (typeof location !== "undefined" && location) {
+      if (typeof location.assign === "function") location.assign(dest);
+      else location.href = dest;
+    }
+    return;
+  }
+  if (item.perfParamKey) {
+    state.pendingViewFocus = { viewId: "performance", target: "param:" + item.perfParamKey };
+    if (state.view === "performance" && $("#perfAdvancedDetails") && typeof applyPendingPerformanceFocus === "function") {
+      applyPendingPerformanceFocus($("#content"));
+      return;
+    }
+    await go("performance");
+    return;
+  }
+  if ((item.kind === "view" || item.kind === "action") && item.viewId) {
+    if (item.moduleId) {
+      state.configModule = item.moduleId;
+    }
+    if (item.focusTarget) {
+      state.pendingViewFocus = { viewId: item.viewId, target: item.focusTarget };
+    }
+    const goOpts = item.queryParams && typeof item.queryParams === "object" ? Object.assign({}, item.queryParams) : undefined;
+    await go(item.viewId, goOpts);
+    return;
+  }
+  if (item.moduleId) {
+    const sameModuleMounted =
+      state.view === "config" &&
+      state.configModule === item.moduleId &&
+      Boolean($("#content #configForm") || $("#configForm"));
+    state.configModule = item.moduleId;
+    if (item.kind === "field" && item.fieldKey) {
+      configSearchState.pendingTarget = {
+        moduleId: item.moduleId,
+        fieldKey: item.fieldKey,
+        isAdvanced: Boolean(item.isAdvanced),
+      };
+    } else {
+      configSearchState.pendingTarget = null;
+    }
+    if (sameModuleMounted) {
+      applyPendingConfigFocus($("#content"));
+      return;
+    }
+    await go("config", { useCachedSchema: Boolean(state.configSchema && state.configSchema.schema) });
+  }
+}
+
+function applyPendingConfigFocus(rootNode) {
+  const target = configSearchState.pendingTarget;
+  if (!target || target.moduleId !== state.configModule) return;
+  configSearchState.pendingTarget = null;
+
+  const scope = rootNode || $("#content");
+  if (!scope) return;
+  const safeKey = String(target.fieldKey || "").replace(/["\\]/g, "\\$&");
+  const fieldEl = scope.querySelector('[data-config-field="' + safeKey + '"]');
+  if (!fieldEl) return;
+
+  let details = fieldEl.closest("details.config-advanced") || fieldEl.closest("details");
+  while (details) {
+    if (typeof details.__cancelSmoothAnim === "function") details.__cancelSmoothAnim();
+    if (!details.open) details.open = true;
+    details =
+      details.parentElement && typeof details.parentElement.closest === "function"
+        ? details.parentElement.closest("details")
+        : null;
+  }
+
+  let reducedMotion = false;
+  try {
+    reducedMotion = Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+  } catch (error) { /* 忽略 */ }
+
+  requestAnimationFrame(() => {
+    if (typeof fieldEl.scrollIntoView === "function") {
+      try {
+        fieldEl.scrollIntoView({ behavior: reducedMotion ? "auto" : "smooth", block: "center" });
+      } catch (error) {
+        fieldEl.scrollIntoView();
+      }
+    }
+    $$(".config-field.is-search-hit", scope).forEach((el) => el.classList.remove("is-search-hit"));
+    void fieldEl.offsetWidth;
+    fieldEl.classList.add("is-search-hit");
+    window.clearTimeout(configSearchState.hitTimer);
+    configSearchState.hitTimer = window.setTimeout(() => {
+      fieldEl.classList.remove("is-search-hit");
+    }, 2200);
+
+    const focusable =
+      fieldEl.querySelector('.cfg-choice-card.is-active:not([disabled])') ||
+      fieldEl.querySelector('input:not([type="hidden"]):not([disabled]), select:not([disabled]), button:not([disabled])');
+    if (focusable && typeof focusable.focus === "function") {
+      try { focusable.focus({ preventScroll: true }); } catch (error) { /* 忽略 */ }
+    }
+  });
+}
+
+function mountConfigSearchTrigger() {
+  const foot = $(".rail-foot");
+  if (foot && !$("#configSearchBtn")) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.id = "configSearchBtn";
+    btn.className = "rail-search-btn";
+    btn.title = "搜索全部配置项 (" + shortcutBadgeText() + ")";
+    btn.setAttribute("aria-label", "搜索配置");
+    btn.innerHTML =
+      icon("search", "rail-search-icon") +
+      '<span class="rail-search-label">搜索配置</span>' +
+      '<kbd class="rail-search-kbd">' + esc(shortcutBadgeText()) + "</kbd>";
+    btn.addEventListener("click", () => openConfigSearch());
+    foot.insertBefore(btn, foot.firstChild);
+  }
+
+  const tools = $(".topbar-tools");
+  if (tools && !$("#topbarConfigSearchBtn")) {
+    const topBtn = document.createElement("button");
+    topBtn.type = "button";
+    topBtn.id = "topbarConfigSearchBtn";
+    topBtn.className = "tool-btn topbar-config-search-btn";
+    topBtn.title = "搜索全部配置项 (" + shortcutBadgeText() + ")";
+    topBtn.setAttribute("aria-label", "搜索配置");
+    topBtn.innerHTML = icon("search", "topbar-search-icon") + "<span>配置</span>";
+    topBtn.addEventListener("click", () => openConfigSearch());
+    const refreshBtn = $("#refreshBtn", tools);
+    if (refreshBtn && refreshBtn.parentNode === tools) {
+      tools.insertBefore(topBtn, refreshBtn);
+    } else {
+      tools.appendChild(topBtn);
+    }
+  }
+}
+
+function initConfigSearch() {
+  if (configSearchState.initialized) return;
+  configSearchState.initialized = true;
+  mountConfigSearchTrigger();
+
+  document.addEventListener("keydown", (event) => {
+    const key = String(event.key || "");
+    if ((event.ctrlKey || event.metaKey) && !event.altKey && key.toLowerCase() === "k") {
+      event.preventDefault();
+      stopEventPropagation(event, true);
+      if (configSearchState.open) {
+        const input = $("#configSearchInput");
+        if (input) {
+          input.focus();
+          input.select();
+        }
+      } else {
+        openConfigSearch();
+      }
+      return;
+    }
+
+    if (key === "Escape" && configSearchState.open) {
+      if (isImeComposing(event, configSearchState.composing)) return;
+      event.preventDefault();
+      stopEventPropagation(event, true);
+      closeConfigSearch();
+      return;
+    }
+
+    if (
+      key === "/" &&
+      !isImeComposing(event, false) &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.altKey &&
+      !configSearchState.open &&
+      !isEditableElement(event.target) &&
+      !(state.mode === "cinema" && state.view === "overview")
+    ) {
+      event.preventDefault();
+      stopEventPropagation(event, false);
+      openConfigSearch();
+    }
+  });
+}
 
 /* ============================================================
    视图：权限拓扑
    ============================================================ */
-const ACL_MODE_LABELS = { whitelist: "白名单", blacklist: "黑名单" };
-
-const SCOPE_SWITCHES = [
-  ["private_capture_enabled", "私聊捕获"],
-  ["group_capture_enabled", "群聊捕获"],
-  ["private_recall_enabled", "私聊召回"],
-  ["group_recall_enabled", "群聊召回"],
-  ["private_topology_enabled", "私聊参与拓扑"],
-  ["group_topology_enabled", "群聊参与拓扑"],
-];
-
-const ACL_MAX_MATRIX = 8;
-const ACL_MAX_EXPANDED = 16;
-
-const aclState = { query: "", onlyLinked: false, selected: "", expanded: false };
-
-function winKey(scope, id) {
-  return compact(scope) + ":" + compact(id);
-}
-
-function winName(win) {
-  return compact(win.label) || compact(win.target_name) || compact(win.id) || "未命名窗口";
-}
-
-function winColor(scope) {
-  return compact(scope) === "private" ? "var(--c-private)" : compact(scope) === "group" ? "var(--c-group)" : "var(--text-3)";
-}
-
-function winTone(scope) {
-  return compact(scope) === "private" ? "private" : compact(scope) === "group" ? "group" : "";
+function createAclViewHost(nodeRef) {
+  return {
+    $,
+    $$,
+    kpi,
+    badge,
+    card,
+    emptyState,
+    fmtInt,
+    toast,
+    withBusy,
+    bindSmoothDetails,
+    registerCleanup: registerViewCleanup,
+    api: {
+      aclExplain: (ownerScope, ownerId, readerScope, readerId) =>
+        apiGet(
+          "/acl/explain?owner_scope=" + encodeURIComponent(ownerScope) +
+          "&owner_id=" + encodeURIComponent(ownerId) +
+          "&reader_scope=" + encodeURIComponent(readerScope) +
+          "&reader_id=" + encodeURIComponent(readerId)
+        ),
+      aclUpsert: (payload) => apiPost("/acl/upsert", payload),
+      aclDelete: (payload) => apiPost("/acl/delete", payload),
+      aclPolicy: (payload) => apiPost("/acl/policy", payload),
+      aclPolicyDelete: (payload) => apiPost("/acl/policy/delete", payload),
+      aclBatch: (payload) => apiPost("/acl/batch", payload),
+      updateScopeControl: (values) => apiPost("/config/module/update", { module: "scope_control", values }),
+    },
+    refreshInPlace() {
+      invalidatePool();
+      return go("acl", { inPlace: true });
+    },
+    openMemoryInspect(opts) {
+      const cfg = opts || {};
+      state.filters.scope = cfg.scope || "";
+      state.filters.q = cfg.q || "";
+      state.filters.target = cfg.target || "";
+      state.filters.visibility = "";
+      state.filters.lifecycle = "";
+      state.filters.memoryType = "";
+      return go("inspect");
+    },
+    rerenderLocal(cachedData) {
+      const targetNode = nodeRef.current;
+      const aclMod = window.MemoryAclView;
+      if (!targetNode || !aclMod) return;
+      const hostEl = $("#content");
+      const prevScroll = hostEl ? hostEl.scrollTop : 0;
+      const active = document.activeElement;
+      const activeId = active && active.id && targetNode.contains(active) ? active.id : "";
+      const selStart = activeId && typeof active.selectionStart === "number" ? active.selectionStart : null;
+      const selEnd = activeId && typeof active.selectionEnd === "number" ? active.selectionEnd : null;
+      runActiveViewCleanups();
+      const nextHost = createAclViewHost(nodeRef);
+      targetNode.innerHTML = aclMod.render(cachedData, nextHost);
+      aclMod.mount(targetNode, cachedData, nextHost);
+      if (hostEl) hostEl.scrollTop = prevScroll;
+      if (activeId) {
+        const nextInput = $("#" + activeId.replace(/[^a-zA-Z0-9_-]/g, "\\$&"), targetNode);
+        if (nextInput && typeof nextInput.focus === "function") {
+          try { nextInput.focus({ preventScroll: true }); } catch (_) { nextInput.focus(); }
+          if (selStart !== null && typeof nextInput.setSelectionRange === "function") {
+            try { nextInput.setSelectionRange(selStart, selEnd === null ? selStart : selEnd); } catch (_) {}
+          }
+        }
+      }
+    },
+  };
 }
 
 defineView("acl", {
   title: "权限拓扑",
   navLabel: "权限拓扑",
   eyebrow: "Settings · ACL",
-  hint: "谁可以读到哪个窗口的记忆 —— 授权矩阵、单个窗口策略与全局范围开关",
+  hint: "决定在某个窗口聊天时，她能否想起其他窗口的事 —— 所见即实际生效结果",
   async load() {
     const result = await apiTry(() => apiGet("/acl/matrix"), null);
     if (!result) return { error: "权限矩阵读取失败" };
@@ -3948,452 +6126,575 @@ defineView("acl", {
   },
   render(data) {
     if (data.error) return card("权限拓扑", "", emptyState("读取失败", data.error));
-
-    const windows = Array.isArray(data.windows) ? data.windows : [];
-    const rules = Array.isArray(data.rules) ? data.rules : [];
-    const policies = Array.isArray(data.policies) ? data.policies : [];
-    const scopeControl = data.scope_control || {};
-
-    const ruleMap = {};
-    rules.forEach((rule) => {
-      ruleMap[winKey(rule.owner_scope, rule.owner_id) + ">" + winKey(rule.reader_scope, rule.reader_id)] = rule;
-    });
-    const policyMap = {};
-    policies.forEach((policy) => {
-      policyMap[winKey(policy.window_scope, policy.window_id)] = policy;
-    });
-
-    const outDeg = {};
-    const inDeg = {};
-    rules.forEach((rule) => {
-      const owner = winKey(rule.owner_scope, rule.owner_id);
-      const reader = winKey(rule.reader_scope, rule.reader_id);
-      outDeg[owner] = (outDeg[owner] || 0) + 1;
-      inDeg[reader] = (inDeg[reader] || 0) + 1;
-    });
-
-    const query = aclState.query.trim().toLowerCase();
-    let candidates = windows.slice();
-    if (aclState.onlyLinked) {
-      candidates = candidates.filter(
-        (win) => (outDeg[winKey(win.scope, win.id)] || 0) + (inDeg[winKey(win.scope, win.id)] || 0) > 0
-      );
+    const aclMod = window.MemoryAclView;
+    if (!aclMod || typeof aclMod.render !== "function") {
+      return card("权限拓扑", "", emptyState("模块未加载", "请刷新页面后重试。"));
     }
-    if (query) {
-      candidates = candidates.filter((win) => (winName(win) + " " + compact(win.id)).toLowerCase().indexOf(query) >= 0);
+    return aclMod.render(data, createAclViewHost({ current: null }));
+  },
+  mount(node, data) {
+    if (!data || data.error) return;
+    const aclMod = window.MemoryAclView;
+    if (!aclMod || typeof aclMod.mount !== "function") return;
+    aclMod.mount(node, data, createAclViewHost({ current: node }));
+    if (state.pendingViewFocus?.viewId === "acl") {
+      const targetId = state.pendingViewFocus.target;
+      state.pendingViewFocus = null;
+      const target = targetId === "aclQuery" || targetId === "aclPickerSearch"
+        ? $("#aclPickerSearch", node) || $("#aclMxSearch", node)
+        : targetId === "aclScopeSave" ? $("#aclScopeSave", node) : null;
+      if (target) {
+        requestAnimationFrame(() => {
+          if (!target.isConnected) return;
+          target.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "center" });
+          target.focus({ preventScroll: true });
+        });
+      }
     }
-    candidates.sort((a, b) => int(b.memory_count) - int(a.memory_count));
+  },
+});
 
-    const cap = aclState.expanded ? ACL_MAX_EXPANDED : ACL_MAX_MATRIX;
-    const shown = candidates.slice(0, cap);
+/* ============================================================
+   视图：性能调优
+   ============================================================ */
+const perfUiState = {
+  draftProfile: "",
+  preserveOnSwitch: false,
+  advancedOpen: false,
+  lastHotReload: null,
+};
 
-    if (!shown.some((win) => winKey(win.scope, win.id) === aclState.selected)) {
-      const ranked = shown.slice().sort((a, b) => {
-        const ka = winKey(a.scope, a.id);
-        const kb = winKey(b.scope, b.id);
-        const diff = (outDeg[kb] || 0) + (inDeg[kb] || 0) - ((outDeg[ka] || 0) + (inDeg[ka] || 0));
-        return diff !== 0 ? diff : int(b.memory_count) - int(a.memory_count);
-      });
-      aclState.selected = ranked.length ? winKey(ranked[0].scope, ranked[0].id) : "";
-    }
-    const selKey = aclState.selected;
-    const selected = shown.find((win) => winKey(win.scope, win.id) === selKey) || null;
+function fmtMemMb(mb) {
+  const n = Number(mb);
+  if (!Number.isFinite(n) || n <= 0) return "未知内存";
+  if (n < 1024) return Math.round(n) + " MiB";
+  return num(n / 1024, 1) + " GiB";
+}
 
-    /* ---------- 矩阵 ---------- */
-    let matrix = "";
-    if (!shown.length) {
-      matrix = emptyState("没有可展示的窗口", "调整筛选条件，或先在记忆库里产生一些窗口。");
-    } else {
-      const cols = "grid-template-columns: 138px repeat(" + shown.length + ", 68px)";
-      const headRow =
-        '<div class="mx-corner">被读方 ＼ 读取方</div>' +
-        shown
-          .map(
-            (win, index) =>
-              '<div class="mx-ch" data-c="' + index + '"><b>' + esc(shortId(win.id)) + "</b><span>" +
-              esc(clip(winName(win), 8)) + "</span></div>"
-          )
-          .join("");
-      const bodyRows = shown
-        .map((owner, r) => {
-          const ownerKey = winKey(owner.scope, owner.id);
-          const rowHead =
-            '<button class="mx-rh' + (ownerKey === selKey ? " is-sel" : "") + '" type="button" data-r="' + r +
-            '" data-pick="' + esc(ownerKey) + '"><i style="background:' + winColor(owner.scope) + '"></i><b>' +
-            esc(winName(owner)) + "</b></button>";
-          const cells = shown
-            .map((reader, c) => {
-              if (r === c) return '<div class="mx-cell" data-state="self">自身</div>';
-              const rule = ruleMap[ownerKey + ">" + winKey(reader.scope, reader.id)];
-              const state = rule ? (rule.effect === "deny" ? "deny" : "allow") : "";
-              const glyph =
-                state === "allow"
-                  ? '<span class="dot"></span>'
-                  : state === "deny"
-                  ? '<span class="cross">×</span>'
-                  : "";
-              return (
-                '<button class="mx-cell" type="button" data-state="' + state + '" data-r="' + r + '" data-c="' + c + '"' +
-                ' data-owner-scope="' + esc(owner.scope) + '" data-owner-id="' + esc(owner.id) + '"' +
-                ' data-reader-scope="' + esc(reader.scope) + '" data-reader-id="' + esc(reader.id) + '"' +
-                (rule ? ' data-rule="' + esc(rule.id) + '"' : "") +
-                ' aria-label="' + esc(winName(owner) + " 授权给 " + winName(reader)) + '">' + glyph + "</button>"
-              );
-            })
-            .join("");
-          return rowHead + cells;
-        })
-        .join("");
-      matrix =
-        '<div class="mx-scroll"><div class="mx" id="mxGrid" style="' + cols + '">' + headRow + bodyRows + "</div>" +
-        '<div class="mx-tip" id="mxTip"></div></div>';
-    }
+function fmtPerfValue(param, rawVal) {
+  if (param.value_type === "bool") return rawVal ? "已开启" : "已关闭";
+  if (param.value_type === "enum") return compact(rawVal, "-");
+  const scale = Number(param.display_scale) || 1;
+  const numeric = Number(rawVal);
+  if (!Number.isFinite(numeric)) return "-";
+  const shown = scale > 1 ? num(numeric / scale, 1) : num(numeric, param.value_type === "float" ? 1 : 0);
+  return param.unit ? shown + " " + param.unit : shown;
+}
 
-    /* ---------- 授权密度 ---------- */
-    const density = candidates
-      .slice(0, 12)
-      .map((win) => {
-        const key = winKey(win.scope, win.id);
+function toDisplayInputValue(param, rawVal) {
+  const scale = Number(param.display_scale) || 1;
+  if (param.value_type === "int" || param.value_type === "float") {
+    const numeric = Number(rawVal);
+    if (!Number.isFinite(numeric)) return "";
+    if (scale > 1) return String(Math.round(numeric / scale));
+    return String(numeric);
+  }
+  return String(rawVal ?? "");
+}
+
+function parseInputToRawValue(param, el) {
+  if (!el) return null;
+  if (param.value_type === "bool") return Boolean(el.checked);
+  if (param.value_type === "enum") return String(el.value || "");
+  const numeric = Number(el.value);
+  if (!Number.isFinite(numeric)) return null;
+  const scale = Number(param.display_scale) || 1;
+  if (param.value_type === "int") return Math.round(numeric * scale);
+  return Math.round(numeric * 100) / 100;
+}
+
+function perfValuesEqual(param, a, b) {
+  if (param.value_type === "bool") return Boolean(a) === Boolean(b);
+  if (param.value_type === "float") return Math.abs(Number(a) - Number(b)) < 1e-6;
+  if (param.value_type === "int") return Math.round(Number(a)) === Math.round(Number(b));
+  return String(a ?? "").trim().toLowerCase() === String(b ?? "").trim().toLowerCase();
+}
+
+defineView("performance", {
+  title: "性能调优",
+  navLabel: "性能调优",
+  eyebrow: "Settings · Performance",
+  hint: "按机器配置选择 5 档统一性能策略，也可展开微调数据库与检索底层参数",
+  async load() {
+    perfUiState.draftProfile = "";
+    perfUiState.preserveOnSwitch = false;
+    const res = await apiGet("/performance/tuning");
+    return (res && res.tuning) || res || {};
+  },
+  render(data) {
+    const hw = data.hardware || {};
+    const tiers = Array.isArray(data.tiers) ? data.tiers : [];
+    const groups = Array.isArray(data.groups) ? data.groups : [];
+    const params = Array.isArray(data.params) ? data.params : [];
+    const clamped = Array.isArray(data.clamped_fields) ? data.clamped_fields : [];
+    const dbSummary = data.db_summary || {};
+    const savedProfile = compact(data.profile, "auto");
+    const activeProfile = perfUiState.draftProfile || savedProfile;
+    const effectiveTierLabel = compact(data.effective_tier_label || data.effective_tier, "均衡推荐");
+    const profileLabel = compact(data.profile_label || savedProfile, "智能自动");
+    const overrideCount = Math.max(0, int(data.override_count));
+    const switchingWithOverrides = activeProfile !== savedProfile && overrideCount > 0;
+
+    const memSourceTag = {
+      cgroup_v2: "容器 cgroup v2 限额",
+      cgroup_v1: "容器 cgroup v1 限额",
+      windows: "主机物理内存",
+      proc_meminfo: "主机物理内存",
+      sysconf: "主机物理内存",
+    }[hw.memory_source] || "自动识别";
+
+    const statusBadgeText = overrideCount > 0
+      ? "基于「" + effectiveTierLabel + "」· 已微调 " + overrideCount + " 项"
+      : savedProfile === "auto"
+      ? "智能自动 · 当前生效：" + effectiveTierLabel
+      : "当前生效：" + profileLabel;
+
+    const hero =
+      '<section class="card perf-hero">' +
+        '<div class="perf-hero-top">' +
+          '<div class="perf-hero-copy">' +
+            '<div class="perf-hw-chips">' +
+              '<span class="perf-chip is-accent">可用内存：' + esc(fmtMemMb(hw.effective_memory_mb)) + "</span>" +
+              '<span class="perf-chip">CPU：' + esc(fmtInt(hw.cpu_count || 2)) + " 核</span>" +
+              '<span class="perf-chip">' + esc(memSourceTag) + "</span>" +
+              (hw.is_32bit ? '<span class="perf-chip is-warn">32 位环境 · 自动关 mmap</span>' : "") +
+            "</div>" +
+            '<p class="perf-hero-reason">' + esc(compact(hw.recommendation_reason, "已根据当前硬件自动评估推荐性能档位。")) + "</p>" +
+            '<p class="perf-orthogonal-note">' + esc(compact(data.orthogonal_notice, "功能预设管「记多少、用哪些能力」，性能档位管「跑多快、占多少内存硬盘」，两者互不冲突。")) + "</p>" +
+          "</div>" +
+          '<div class="perf-status-pill' + (overrideCount > 0 ? " is-overridden" : "") + '">' +
+            '<span class="perf-status-dot" aria-hidden="true"></span>' +
+            '<span>' + esc(statusBadgeText) + "</span>" +
+          "</div>" +
+        "</div>" +
+      "</section>";
+
+    const clampBanner = clamped.length
+      ? '<section class="perf-clamp-banner" role="status">' +
+          '<div class="perf-clamp-head"><b>已触发防爆内存安全限幅（' + clamped.length + ' 项）</b><span>为防止低配机器 OOM 崩溃，系统已按本机可用内存自动收紧下列参数：</span></div>' +
+          '<ul class="perf-clamp-list">' +
+            clamped.map((c) => "<li>" + esc(c.reason || (c.label + " 已自动限幅")) + "</li>").join("") +
+          "</ul>" +
+        "</section>"
+      : "";
+
+    const tierCards = tiers
+      .map((tier) => {
+        const isSel = tier.id === activeProfile;
+        const isRecommended = tier.id === hw.recommended_tier;
+        const extraTag = tier.id === "auto"
+          ? "自动匹配：" + (tiers.find((t) => t.id === hw.recommended_tier)?.label || effectiveTierLabel)
+          : isRecommended
+          ? "本机推荐"
+          : tier.badge;
         return (
-          '<button class="density-chip' + (key === selKey ? " is-sel" : "") + '" type="button" data-pick="' + esc(key) + '">' +
-          esc(winName(win)) + "<em>出 " + int(outDeg[key]) + " · 入 " + int(inDeg[key]) + "</em></button>"
+          '<button type="button" class="perf-tier-card' + (isSel ? " is-active" : "") + '"' +
+          ' role="radio" aria-checked="' + (isSel ? "true" : "false") + '"' +
+          ' data-perf-tier="' + esc(tier.id) + '">' +
+            '<div class="perf-tier-head">' +
+              '<span class="cfg-choice-dot" aria-hidden="true"></span>' +
+              '<strong class="perf-tier-title">' + esc(tier.label) + "</strong>" +
+              (extraTag ? '<span class="perf-tier-badge' + (isRecommended || tier.id === "auto" ? " is-rec" : "") + '">' + esc(extraTag) + "</span>" : "") +
+            "</div>" +
+            '<div class="perf-tier-tagline">' + esc(tier.tagline) + "</div>" +
+            '<div class="perf-tier-scene">' + esc(tier.target_scene) + "</div>" +
+            '<div class="perf-tier-highlights">' +
+              (Array.isArray(tier.highlights) ? tier.highlights.map((h) => "<span>" + esc(h) + "</span>").join("") : "") +
+            "</div>" +
+          "</button>"
         );
       })
       .join("");
 
-    /* ---------- 选中窗口 ---------- */
-    let windowCard = "";
-    if (selected) {
-      const key = winKey(selected.scope, selected.id);
-      const policy = policyMap[key] || null;
-      const defaultMode = compact(selected.scope) === "group" ? "blacklist" : "whitelist";
-      const readMode = compact(policy && policy.read_mode) || defaultMode;
-      const shareMode = compact(policy && policy.share_mode) || defaultMode;
-      const captureOn = policy && policy.capture_enabled === false ? false : true;
-      const recallOn = policy && policy.recall_enabled === false ? false : true;
-
-      const outbound = rules.filter((rule) => winKey(rule.owner_scope, rule.owner_id) === key);
-      const inbound = rules.filter((rule) => winKey(rule.reader_scope, rule.reader_id) === key);
-
-      const ruleRow = (rule, direction) =>
-        '<div class="row" style="cursor:default"><div class="row-main">' +
-        '<div class="row-title">' + esc(shortId(direction === "out" ? rule.reader_id : rule.owner_id)) + "</div>" +
-        '<div class="row-sub">' + esc(SCOPE_META[compact(direction === "out" ? rule.reader_scope : rule.owner_scope)] ? SCOPE_META[compact(direction === "out" ? rule.reader_scope : rule.owner_scope)].label : compact(direction === "out" ? rule.reader_scope : rule.owner_scope)) + "</div></div>" +
-        '<div class="row-meta">' +
-        badge(rule.effect === "deny" ? "拒绝" : "允许", rule.effect === "deny" ? "danger" : "ok") +
-        (rule.enabled ? "" : badge("停用", "warn")) +
-        '<button class="btn is-sm is-ghost" type="button" data-del-acl="' + esc(rule.id) + '">删除</button>' +
-        "</div></div>";
-
-      const otherOptions = candidates
-        .filter((win) => winKey(win.scope, win.id) !== key)
-        .map(
-          (win) =>
-            '<option value="' + esc(winKey(win.scope, win.id)) + '">' + esc(winName(win)) + "（" +
-            esc(SCOPE_META[compact(win.scope)] ? SCOPE_META[compact(win.scope)].label : compact(win.scope)) + "）</option>"
-        )
-        .join("");
-
-      windowCard =
-        card(
-          "选中窗口",
-          policy ? "已单独设置策略" : "沿用范围默认",
-          '<div style="display:flex;align-items:center;gap:9px;margin-bottom:12px">' +
-            '<span style="width:8px;height:8px;border-radius:99px;background:' + winColor(selected.scope) + ';flex:none"></span>' +
-            '<div style="min-width:0"><div style="font-size:14px;font-weight:620">' + esc(winName(selected)) + "</div>" +
-            '<div class="mono" style="font-size:11px;color:var(--text-3)">' + esc(compact(selected.id)) + " · " + fmtInt(selected.memory_count) + " 条记忆</div></div>" +
-            badge(SCOPE_META[compact(selected.scope)] ? SCOPE_META[compact(selected.scope)].label : compact(selected.scope), winTone(selected.scope)) +
-          "</div>" +
-          '<div class="section-label" style="margin:2px 0 8px"><h2 style="font-size:11px">出站授权</h2><span class="section-note">谁可以读这里的记忆 · ' + outbound.length + " 条</span></div>" +
-          (outbound.length
-            ? '<div class="row-list">' + outbound.map((rule) => ruleRow(rule, "out")).join("") + "</div>"
-            : '<p class="section-note" style="margin-bottom:10px">还没有把这里的记忆授权给任何窗口。</p>') +
-          '<div class="section-label" style="margin:14px 0 8px"><h2 style="font-size:11px">入站授权</h2><span class="section-note">这里能读到哪些记忆 · ' + inbound.length + " 条</span></div>" +
-          (inbound.length
-            ? '<div class="row-list">' + inbound.map((rule) => ruleRow(rule, "in")).join("") + "</div>"
-            : '<p class="section-note" style="margin-bottom:10px">这里还不能读到其他窗口的记忆。</p>') +
-          '<div class="section-label" style="margin:14px 0 8px"><h2 style="font-size:11px">快速授权</h2></div>' +
-          '<div style="display:grid;grid-template-columns:minmax(0,1fr) 96px auto;gap:7px;align-items:center">' +
-            '<select id="aclAddTarget" style="height:32px;padding:0 9px;border:1px solid var(--border);border-radius:8px;background:var(--surface-2);color:var(--text);font-size:12px">' +
-            (otherOptions || '<option value="">没有其他窗口</option>') + "</select>" +
-            '<select id="aclAddEffect" style="height:32px;padding:0 9px;border:1px solid var(--border);border-radius:8px;background:var(--surface-2);color:var(--text);font-size:12px">' +
-              '<option value="allow">允许</option><option value="deny">拒绝</option>' +
-            "</select>" +
-            '<button class="btn is-sm is-primary" type="button" id="aclAddBtn">添加</button>' +
-          "</div>" +
-          '<p class="section-note" style="margin-top:7px">等价于在矩阵里点这一格：从「本窗口」授权给所选窗口。</p>'
-        ) +
-        card(
-          "窗口策略",
-          policy ? "已单独设置" : "沿用范围默认（" + ACL_MODE_LABELS[defaultMode] + "）",
-          '<div class="config-form">' +
-            '<div class="field is-inline"><span>读取模式</span><select id="aclReadMode">' +
-              Object.keys(ACL_MODE_LABELS).map((key) => '<option value="' + key + '"' + (readMode === key ? " selected" : "") + ">" + ACL_MODE_LABELS[key] + "</option>").join("") +
-            "</select></div>" +
-            '<div class="field is-inline"><span>共享模式</span><select id="aclShareMode">' +
-              Object.keys(ACL_MODE_LABELS).map((key) => '<option value="' + key + '"' + (shareMode === key ? " selected" : "") + ">" + ACL_MODE_LABELS[key] + "</option>").join("") +
-            "</select></div>" +
-            '<label class="switch"><input type="checkbox" id="aclCapture"' + (captureOn ? " checked" : "") + ' /><span class="switch-track"></span><span>捕获新记忆</span></label>' +
-            '<label class="switch"><input type="checkbox" id="aclRecall"' + (recallOn ? " checked" : "") + ' /><span class="switch-track"></span><span>参与召回</span></label>' +
-            '<div class="pill-row" style="justify-content:flex-end">' +
-              '<button class="btn is-sm is-primary" type="button" id="aclPolicySave">保存策略</button>' +
-            "</div>" +
-          "</div>"
-        );
-    } else {
-      windowCard = card("选中窗口", "", emptyState("没有可选窗口", "先在左侧矩阵里选择一个窗口。")) +
-        card("窗口策略", "", emptyState("无策略", "选择窗口后可单独设置读写模式。"));
-    }
-
-    /* ---------- 范围开关 ---------- */
-    const scopeGrid =
-      '<div class="grid g3" style="gap:10px 14px">' +
-      SCOPE_SWITCHES.map(
-        (row) =>
-          '<label class="switch"><input type="checkbox" data-scope-control="' + row[0] + '"' +
-          (scopeControl[row[0]] ? " checked" : "") + ' /><span class="switch-track"></span><span>' + esc(row[1]) + "</span></label>"
-      ).join("") +
+    const switchBar =
+      '<div class="perf-switch-bar" id="perfSwitchBar"' + (switchingWithOverrides ? "" : " hidden") + ">" +
+        '<span class="perf-switch-msg">检测到当前有 <b>' + overrideCount + "</b> 项手动微调，切换到新档位时：</span>" +
+        '<div class="perf-switch-choices" role="radiogroup" aria-label="切换档位时的微调处理">' +
+          '<button type="button" class="btn is-sm' + (!perfUiState.preserveOnSwitch ? " is-primary" : "") + '" data-perf-preserve="0">全部恢复新档位默认（推荐）</button>' +
+          '<button type="button" class="btn is-sm' + (perfUiState.preserveOnSwitch ? " is-primary" : "") + '" data-perf-preserve="1">保留我的微调项</button>' +
+        "</div>" +
       "</div>";
 
-    const denyCount = rules.filter((rule) => rule.effect === "deny").length;
+    const renderParamControl = (param) => {
+      const id = "perf_field_" + param.key.replace(/[^a-zA-Z0-9_]/g, "_");
+      const val = param.effective_value;
+      if (param.value_type === "bool") {
+        return (
+          '<label class="switch">' +
+            '<input type="checkbox" id="' + esc(id) + '" data-perf-input="' + esc(param.key) + '"' + (val ? " checked" : "") + " />" +
+            '<span class="switch-track"></span>' +
+            '<span class="perf-switch-text">' + (val ? "已开启" : "已关闭") + "</span>" +
+          "</label>"
+        );
+      }
+      if (param.value_type === "enum") {
+        const opts = Array.isArray(param.options) ? param.options : [];
+        return (
+          '<select id="' + esc(id) + '" data-perf-input="' + esc(param.key) + '">' +
+            opts
+              .map((opt) => '<option value="' + esc(opt.value) + '"' + (String(val) === String(opt.value) ? " selected" : "") + ">" + esc(opt.label) + "</option>")
+              .join("") +
+          "</select>"
+        );
+      }
+      const scale = Number(param.display_scale) || 1;
+      const minAttr = param.min != null ? ' min="' + esc(scale > 1 ? Math.round(param.min / scale) : param.min) + '"' : "";
+      const maxAttr = param.max != null ? ' max="' + esc(scale > 1 ? Math.round(param.max / scale) : param.max) + '"' : "";
+      const stepAttr = param.step != null ? ' step="' + esc(scale > 1 ? Math.max(1, Math.round(param.step / scale)) : param.step) + '"' : "";
+      return (
+        '<div class="perf-num-wrap">' +
+          '<input type="number" id="' + esc(id) + '" data-perf-input="' + esc(param.key) + '" value="' + esc(toDisplayInputValue(param, val)) + '"' + minAttr + maxAttr + stepAttr + " />" +
+          (param.unit ? '<span class="perf-unit">' + esc(param.unit) + "</span>" : "") +
+        "</div>"
+      );
+    };
+
+    const groupsHtml = groups
+      .map((grp) => {
+        const grpParams = params.filter((p) => p.group === grp.id);
+        if (!grpParams.length) return "";
+        const rows = grpParams
+          .map((p) => {
+            const overridden = Boolean(p.overridden);
+            const isClamped = Boolean(p.clamped);
+            return (
+              '<div class="perf-param' + (overridden ? " is-overridden" : "") + (isClamped ? " is-clamped" : "") + '" data-perf-param="' + esc(p.key) + '">' +
+                '<div class="perf-param-info">' +
+                  '<div class="perf-param-head">' +
+                    '<strong class="perf-param-label">' + esc(p.label) + "</strong>" +
+                    '<span class="perf-override-pill' + (overridden ? " is-on" : "") + '" data-perf-override-pill="' + esc(p.key) + '">' +
+                      (overridden ? "● 已微调" : "跟随档位") +
+                    "</span>" +
+                    '<span class="perf-scope-pill' + (p.hot_reload ? " is-hot" : "") + '">' + esc(p.effect_scope || (p.hot_reload ? "立即生效" : "下次重启生效")) + "</span>" +
+                    (isClamped ? '<span class="perf-clamp-pill">已安全限幅</span>' : "") +
+                  "</div>" +
+                  '<div class="perf-param-summary">' + esc(p.summary) + "</div>" +
+                  '<div class="perf-param-effects">' +
+                    '<span><b>▲</b> ' + esc(p.up_effect) + "</span>" +
+                    '<span><b>▼</b> ' + esc(p.down_effect) + "</span>" +
+                  "</div>" +
+                  '<div class="perf-param-meta">' +
+                    '<span>当前生效：<b>' + esc(fmtPerfValue(p, p.effective_value)) + "</b></span>" +
+                    '<span>档位默认：' + esc(fmtPerfValue(p, p.tier_default)) + "</span>" +
+                    '<code class="mono">' + esc(p.key) + "</code>" +
+                  "</div>" +
+                "</div>" +
+                '<div class="perf-param-ctrl">' +
+                  renderParamControl(p) +
+                  '<button type="button" class="btn is-sm perf-reset-one" data-perf-reset-key="' + esc(p.key) + '"' + (overridden ? "" : " disabled") + ">恢复跟随档位</button>" +
+                "</div>" +
+              "</div>"
+            );
+          })
+          .join("");
+        return (
+          '<section class="perf-group">' +
+            '<div class="perf-group-head"><h4>' + esc(grp.label) + "</h4><span>" + esc(grp.desc) + "</span></div>" +
+            '<div class="perf-group-list">' + rows + "</div>" +
+          "</section>"
+        );
+      })
+      .join("");
+
+    const advancedDetails =
+      '<details class="config-advanced perf-advanced" id="perfAdvancedDetails"' + (perfUiState.advancedOpen ? " open" : "") + ">" +
+        "<summary>" +
+          "<span>展开高级性能微调（" + params.length + " 项）</span>" +
+          (overrideCount > 0 ? '<span class="perf-summary-badge">已微调 ' + overrideCount + " 项</span>" : '<span class="perf-summary-hint">一般选上面 5 档即可，有特殊需求再微调</span>') +
+        "</summary>" +
+        '<div class="config-advanced-body"><div class="config-advanced-inner">' +
+          '<div class="perf-adv-toolbar">' +
+            '<span>绿色标签项保存后立即热刷新连接池与缓存；灰色标签项在下次重启 AstrBot 时生效。</span>' +
+            '<button type="button" class="btn is-sm" id="perfResetAllBtn"' + (overrideCount > 0 ? "" : " disabled") + ">全部恢复档位默认</button>" +
+          "</div>" +
+          groupsHtml +
+        "</div></div>" +
+      "</details>";
+
+    const saveBar =
+      '<div class="perf-save-bar">' +
+        '<div class="perf-save-hint">' +
+          (perfUiState.lastHotReload
+            ? "上次热刷新：读连接池代次 #" + esc(fmtInt(perfUiState.lastHotReload.read_pool_generation || 0)) +
+              "（" + esc(fmtInt(perfUiState.lastHotReload.read_pool_max || 0)) + " 路 · 页缓存 " +
+              esc(fmtInt(perfUiState.lastHotReload.cache_size_mb || 0)) + " MB · mmap " +
+              esc(fmtInt(perfUiState.lastHotReload.mmap_size_mb || 0)) + " MB）"
+            : "保存后立即写入插件配置并热刷新 SQLite 缓存、并发读连接池与检索预算。") +
+        "</div>" +
+        '<div class="perf-save-actions">' +
+          '<button type="button" class="btn is-sm" id="perfResetAllFooterBtn"' + (overrideCount > 0 ? "" : " disabled") + ">全部恢复档位默认</button>" +
+          '<button type="button" class="btn is-primary" id="perfSaveBtn">保存并立即生效</button>' +
+        "</div>" +
+      "</div>";
+
+    const dbStrip =
+      '<section class="card perf-db-strip">' +
+        '<div class="perf-db-strip-copy">' +
+          '<div class="perf-db-strip-title">' + icon("db", "perf-db-icon") + "<b>数据库体积速览</b>" +
+            '<span class="perf-db-total">' + esc(fmtBytes(dbSummary.grand_total_bytes || dbSummary.primary_total_bytes || 0)) + "</span>" +
+          "</div>" +
+          '<div class="perf-db-strip-meta">' +
+            "主库 " + esc(fmtBytes(dbSummary.primary_db_bytes || 0)) +
+            " · WAL " + esc(fmtBytes(dbSummary.wal_bytes || 0)) +
+            " · 副库 " + esc(fmtBytes(dbSummary.scoped_total_bytes || 0)) +
+            " — 切换半精度 float16 或感觉库偏大时，可前往一键无损瘦身。" +
+          "</div>" +
+        "</div>" +
+        '<button type="button" class="btn is-sm" id="perfGoDbHealthBtn">前往数据库体检与一键瘦身 →</button>' +
+      "</section>";
 
     return (
-      '<div class="grid" style="gap:14px">' +
-      '<div class="kpi-row">' +
-        kpi("参与拓扑的窗口", fmtInt(windows.length), "矩阵展示 " + fmtInt(shown.length) + " 个", "fact") +
-        kpi("授权规则", fmtInt(rules.length), "跨窗口读写授权", "gold") +
-        kpi("其中拒绝", fmtInt(denyCount), "显式禁止读取", denyCount ? "relation" : "fact") +
-        kpi("窗口策略", fmtInt(policies.length), "未设置走范围默认", "accent") +
-      "</div>" +
-      '<div class="grid split-2">' +
+      '<div class="perf-view">' +
+        hero +
+        clampBanner +
         card(
-          "授权矩阵",
-          "行＝被读方 · 列＝读取方",
-          '<div style="display:flex;gap:7px;align-items:center;flex-wrap:wrap;margin-bottom:11px">' +
-            '<div class="pill-row">' +
-              '<button class="pill' + (aclState.onlyLinked ? "" : " is-active") + '" type="button" data-acl-filter="all">全部窗口</button>' +
-              '<button class="pill' + (aclState.onlyLinked ? " is-active" : "") + '" type="button" data-acl-filter="linked">仅显示有规则</button>' +
-            "</div>" +
-            '<input id="aclQuery" type="search" placeholder="搜索窗口名或 ID" value="' + esc(aclState.query) +
-              '" style="flex:1;min-width:150px;height:30px;padding:0 10px;border:1px solid var(--border);border-radius:8px;background:var(--surface-2);color:var(--text);font-size:12px;outline:none" />' +
-            (candidates.length > shown.length || aclState.expanded
-              ? '<button class="pill" type="button" data-acl-filter="expand">' +
-                (aclState.expanded ? "收起" : "显示全部 " + fmtInt(candidates.length) + " 个 ›") + "</button>"
-              : "") +
-          "</div>" +
-          matrix +
-          '<div class="pill-row" style="margin-top:11px;font-size:11px;color:var(--text-3)">' +
-            '<span class="badge" data-tone="ok">● 允许读取</span>' +
-            '<span class="badge" data-tone="danger">× 拒绝读取</span>' +
-            '<span class="badge">空 未显式授权</span>' +
-            '<span class="badge">自身 同窗口无需授权</span>' +
-          "</div>" +
-          '<p class="section-note" style="margin-top:9px">点击格子循环切换：未授权 → 允许 → 拒绝 → 未授权。灰色空格不代表禁止，由两侧窗口策略共同判定。</p>' +
-          (density
-            ? '<div class="section-label" style="margin:16px 0 8px"><h2 style="font-size:11px">窗口授权密度</h2><span class="section-note">出站 / 入站</span></div>' +
-              '<div class="density-wrap">' + density + "</div>"
-            : "")
+          "选择性能档位",
+          "点选最贴合你机器配置的档位；不确定时直接选「智能自动」即可",
+          '<div class="perf-tier-grid" role="radiogroup" aria-label="性能档位选择">' + tierCards + "</div>" +
+            switchBar +
+            advancedDetails +
+            saveBar,
+          "",
+          "perf-main-card"
         ) +
-        '<div style="display:grid;gap:14px;align-content:start">' + windowCard + "</div>" +
-      "</div>" +
-      card(
-        "范围开关",
-        "关闭只停用对应能力，不删除已有记忆；参与拓扑关闭后，该范围的窗口不再出现在矩阵里",
-        scopeGrid,
-        '<button class="btn is-sm is-primary" type="button" id="aclScopeSave">保存范围开关</button>'
-      ) +
+        dbStrip +
       "</div>"
     );
   },
-  mount(node) {
-    const grid = $("#mxGrid", node);
-    const tip = $("#mxTip", node);
+  mount(node, data) {
+    const params = Array.isArray(data.params) ? data.params : [];
+    const paramMap = {};
+    params.forEach((p) => { paramMap[p.key] = p; });
+    const savedProfile = compact(data.profile, "auto");
+    let selectedProfile = perfUiState.draftProfile || savedProfile;
+    const overrideCount = Math.max(0, int(data.override_count));
 
-    if (grid) {
-      const clearHot = () => {
-        $$(".is-hot", grid).forEach((item) => item.classList.remove("is-hot"));
-      };
-      grid.addEventListener("mouseover", (event) => {
-        const cell = event.target.closest(".mx-cell");
-        if (!cell || cell.dataset.state === "self") {
-          clearHot();
-          if (tip) tip.classList.remove("is-on");
-          return;
-        }
-        const r = cell.dataset.r;
-        const c = cell.dataset.c;
-        clearHot();
-        $$('.mx-cell[data-r="' + r + '"], .mx-cell[data-c="' + c + '"]', grid).forEach((item) =>
-          item.classList.add("is-hot")
-        );
-        const rowHead = $('.mx-rh[data-r="' + r + '"]', grid);
-        if (rowHead) rowHead.classList.add("is-hot");
-        const colHead = $('.mx-ch[data-c="' + c + '"]', grid);
-        if (colHead) colHead.classList.add("is-hot");
-        cell.classList.add("is-hot");
-        if (tip) {
-          const state = cell.dataset.state;
-          const now =
-            state === "allow"
-              ? "当前：允许读取"
-              : state === "deny"
-              ? "当前：拒绝读取"
-              : "当前：未显式授权（按双方策略判定）";
-          const next =
-            state === "allow" ? "点击改为「拒绝」" : state === "deny" ? "点击「清除规则」" : "点击授权「允许」";
-          tip.innerHTML =
-            '<div class="tip-title">' + esc(cell.getAttribute("aria-label") || "") + "</div>" +
-            '<div class="tip-now">' + esc(now) + "</div>" +
-            '<div class="tip-hint">' + esc(next) + "</div>";
-          tip.style.left = cell.offsetLeft + cell.offsetWidth / 2 + "px";
-          tip.style.top = cell.offsetTop + "px";
-          tip.classList.add("is-on");
-        }
-      });
-      grid.addEventListener("mouseleave", () => {
-        clearHot();
-        if (tip) tip.classList.remove("is-on");
-      });
-    }
+    // Track per-field edits made inside this view before clicking Save.
+    const editedOverrides = Object.assign({}, data.overrides || {});
+    const dirtyOverrides = {};
 
-    const cycle = async (cell) => {
-      const payload = {
-        owner_scope: cell.dataset.ownerScope,
-        owner_id: cell.dataset.ownerId,
-        reader_scope: cell.dataset.readerScope,
-        reader_id: cell.dataset.readerId,
-      };
-      const state = cell.dataset.state;
-      const ruleId = compact(cell.dataset.rule);
-      if (state === "allow") {
-        await apiPost("/acl/upsert", Object.assign({ effect: "deny", enabled: true }, payload));
-        toast("已改为拒绝读取", "ok");
-      } else if (state === "deny") {
-        if (!ruleId) {
-          toast("找不到对应规则，请刷新后重试", "error");
-          return;
-        }
-        await apiPost("/acl/delete", { id: ruleId });
-        toast("已清除授权规则", "ok");
-      } else {
-        await apiPost("/acl/upsert", Object.assign({ effect: "allow", enabled: true }, payload));
-        toast("已授权读取", "ok");
+    const syncTierCards = (nextProfile, shouldFocus) => {
+      selectedProfile = nextProfile;
+      perfUiState.draftProfile = nextProfile;
+      const cards = $$(".perf-tier-card", node);
+      cards.forEach((btn) => {
+        const active = btn.dataset.perfTier === nextProfile;
+        btn.classList.toggle("is-active", active);
+        btn.setAttribute("aria-checked", active ? "true" : "false");
+        if (active && shouldFocus && typeof btn.focus === "function") btn.focus();
+      });
+      const shouldShowSwitchBar = nextProfile !== savedProfile && overrideCount > 0;
+      const existingBar = $("#perfSwitchBar", node);
+      if (existingBar) {
+        existingBar.hidden = !shouldShowSwitchBar;
       }
-      invalidatePool();
-      go("acl");
     };
 
-    $$(".mx-cell[data-owner-id]", node).forEach((cell) => {
-      cell.addEventListener("click", async () => {
-        await withBusy("正在更新授权…", () => cycle(cell));
-      });
-    });
-
-    $$("[data-pick]", node).forEach((button) => {
-      button.addEventListener("click", () => {
-        aclState.selected = button.dataset.pick;
-        go("acl");
-      });
-    });
-
-    $$("[data-acl-filter]", node).forEach((button) => {
-      button.addEventListener("click", () => {
-        const mode = button.dataset.aclFilter;
-        if (mode === "all") aclState.onlyLinked = false;
-        else if (mode === "linked") aclState.onlyLinked = true;
-        else if (mode === "expand") aclState.expanded = !aclState.expanded;
-        go("acl");
-      });
-    });
-
-    const queryInput = $("#aclQuery", node);
-    if (queryInput) {
-      const apply = () => {
-        aclState.query = queryInput.value.trim();
-        go("acl");
-      };
-      queryInput.addEventListener("change", apply);
-      queryInput.addEventListener("keydown", (event) => {
-        if (event.key === "Enter") apply();
-      });
-    }
-
-    $$("[data-del-acl]", node).forEach((button) => {
-      button.addEventListener("click", async () => {
-        await withBusy("正在删除…", async () => {
-          await apiPost("/acl/delete", { id: button.dataset.delAcl });
-          invalidatePool();
-          toast("规则已删除", "ok");
-          go("acl");
-        });
-      });
-    });
-
-    const addBtn = $("#aclAddBtn", node);
-    if (addBtn) {
-      addBtn.addEventListener("click", async () => {
-        const target = $("#aclAddTarget", node).value;
-        const effect = $("#aclAddEffect", node).value;
-        const parts = target.split(":");
-        if (parts.length < 2) {
-          toast("请先选择目标窗口", "error");
-          return;
+    const tierButtons = $$(".perf-tier-card", node);
+    tierButtons.forEach((btn, idx) => {
+      btn.addEventListener("click", () => syncTierCards(btn.dataset.perfTier, false));
+      btn.addEventListener("keydown", (event) => {
+        if (event.key === "ArrowRight" || event.key === "ArrowDown") {
+          event.preventDefault();
+          const next = tierButtons[(idx + 1) % tierButtons.length];
+          syncTierCards(next.dataset.perfTier, true);
+        } else if (event.key === "ArrowLeft" || event.key === "ArrowUp") {
+          event.preventDefault();
+          const prev = tierButtons[(idx - 1 + tierButtons.length) % tierButtons.length];
+          syncTierCards(prev.dataset.perfTier, true);
         }
-        const current = compact(aclState.selected).split(":");
-        await withBusy("正在添加…", async () => {
-          await apiPost("/acl/upsert", {
-            owner_scope: current[0] || "",
-            owner_id: current.slice(1).join(":") || "",
-            reader_scope: parts[0] || "",
-            reader_id: parts.slice(1).join(":") || "",
-            effect,
-            enabled: true,
-          });
-          invalidatePool();
-          toast("授权已添加", "ok");
-          go("acl");
+      });
+    });
+
+    $$("[data-perf-preserve]", node).forEach((btn) => {
+      btn.addEventListener("click", () => {
+        perfUiState.preserveOnSwitch = btn.dataset.perfPreserve === "1";
+        $$("[data-perf-preserve]", node).forEach((b) => {
+          b.classList.toggle("is-primary", (b.dataset.perfPreserve === "1") === perfUiState.preserveOnSwitch);
         });
+      });
+    });
+
+    const syncParamRow = (key, rawVal) => {
+      const param = paramMap[key];
+      if (!param) return;
+      const isDiff = rawVal !== null && !perfValuesEqual(param, rawVal, param.tier_default);
+      if (isDiff) {
+        editedOverrides[key] = rawVal;
+        dirtyOverrides[key] = rawVal;
+      } else {
+        editedOverrides[key] = null;
+        dirtyOverrides[key] = null;
+      }
+      const row = $('[data-perf-param="' + key.replace(/["\\]/g, "\\$&") + '"]', node);
+      if (row) row.classList.toggle("is-overridden", isDiff);
+      const pill = $('[data-perf-override-pill="' + key.replace(/["\\]/g, "\\$&") + '"]', node);
+      if (pill) {
+        pill.classList.toggle("is-on", isDiff);
+        pill.textContent = isDiff ? "● 已微调" : "跟随档位";
+      }
+      const resetBtn = $('[data-perf-reset-key="' + key.replace(/["\\]/g, "\\$&") + '"]', node);
+      if (resetBtn) resetBtn.disabled = !isDiff;
+      const anyOverridden = Object.keys(editedOverrides).some((k) => editedOverrides[k] !== null && editedOverrides[k] !== undefined);
+      const r1 = $("#perfResetAllBtn", node);
+      const r2 = $("#perfResetAllFooterBtn", node);
+      if (r1) r1.disabled = !anyOverridden;
+      if (r2) r2.disabled = !anyOverridden;
+    };
+
+    $$("[data-perf-input]", node).forEach((input) => {
+      const key = input.dataset.perfInput;
+      const param = paramMap[key];
+      if (!param) return;
+      const onChange = () => {
+        if (param.value_type === "bool") {
+          const lbl = input.parentElement && input.parentElement.querySelector(".perf-switch-text");
+          if (lbl) lbl.textContent = input.checked ? "已开启" : "已关闭";
+        }
+        syncParamRow(key, parseInputToRawValue(param, input));
+      };
+      input.addEventListener("change", onChange);
+      if (input.type === "number") input.addEventListener("input", onChange);
+    });
+
+    $$("[data-perf-reset-key]", node).forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const key = btn.dataset.perfResetKey;
+        const param = paramMap[key];
+        if (!param) return;
+        const input = $('[data-perf-input="' + key.replace(/["\\]/g, "\\$&") + '"]', node);
+        if (input) {
+          if (param.value_type === "bool") {
+            input.checked = Boolean(param.tier_default);
+            const lbl = input.parentElement && input.parentElement.querySelector(".perf-switch-text");
+            if (lbl) lbl.textContent = input.checked ? "已开启" : "已关闭";
+          } else if (param.value_type === "enum") {
+            input.value = String(param.tier_default);
+          } else {
+            input.value = toDisplayInputValue(param, param.tier_default);
+          }
+        }
+        syncParamRow(key, null);
+      });
+    });
+
+    const advDetails = $("#perfAdvancedDetails", node);
+    if (advDetails) {
+      advDetails.addEventListener("toggle", () => {
+        perfUiState.advancedOpen = Boolean(advDetails.open);
+      });
+    }
+    bindSmoothDetails(node);
+
+    const applyTuning = async (resetAll) => {
+      const profileChanged = selectedProfile !== savedProfile;
+      const payload = {
+        profile: selectedProfile,
+        reset_overrides: Boolean(resetAll),
+        preserve_overrides: resetAll ? false : (profileChanged ? Boolean(perfUiState.preserveOnSwitch) : true),
+      };
+      if (!resetAll) {
+        const sourceMap = (!profileChanged || perfUiState.preserveOnSwitch) ? editedOverrides : dirtyOverrides;
+        const delta = {};
+        Object.keys(sourceMap).forEach((k) => {
+          delta[k] = sourceMap[k];
+        });
+        if (Object.keys(delta).length) payload.overrides = delta;
+      }
+      await withBusy(resetAll ? "正在恢复档位默认…" : "正在应用性能调优…", async () => {
+        try {
+          const res = await apiPost("/performance/tuning", payload);
+          const tuning = (res && res.tuning) || res || {};
+          perfUiState.draftProfile = "";
+          perfUiState.preserveOnSwitch = false;
+          perfUiState.lastHotReload = tuning.hot_reload || null;
+          state.configSchema = null;
+          invalidatePool();
+          const clampedCount = Array.isArray(tuning.clamped_fields) ? tuning.clamped_fields.length : 0;
+          if (clampedCount > 0) {
+            toast("性能调优已生效（" + clampedCount + " 项已触发防爆内存限幅）", "ok");
+          } else {
+            toast(resetAll ? "已恢复所选档位全部默认参数" : "性能调优已保存并热生效", "ok");
+          }
+          await go("performance", { inPlace: true });
+        } catch (error) {
+          toast("性能调优保存失败：" + error.message, "error");
+        }
+      });
+    };
+
+    const saveBtn = $("#perfSaveBtn", node);
+    if (saveBtn) saveBtn.addEventListener("click", () => applyTuning(false));
+    const resetAllBtn = $("#perfResetAllBtn", node);
+    if (resetAllBtn) resetAllBtn.addEventListener("click", () => applyTuning(true));
+    const resetAllFooterBtn = $("#perfResetAllFooterBtn", node);
+    if (resetAllFooterBtn) resetAllFooterBtn.addEventListener("click", () => applyTuning(true));
+
+    const goDbBtn = $("#perfGoDbHealthBtn", node);
+    if (goDbBtn) {
+      goDbBtn.addEventListener("click", () => {
+        state.pendingViewFocus = { viewId: "migrate", target: "dbHealthCard" };
+        go("migrate");
       });
     }
 
-    const policySave = $("#aclPolicySave", node);
-    if (policySave) {
-      policySave.addEventListener("click", async () => {
-        const current = compact(aclState.selected).split(":");
-        await withBusy("正在保存…", async () => {
-          await apiPost("/acl/policy", {
-            window_scope: current[0] || "",
-            window_id: current.slice(1).join(":") || "",
-            read_mode: $("#aclReadMode", node).value,
-            share_mode: $("#aclShareMode", node).value,
-            capture_enabled: $("#aclCapture", node).checked,
-            recall_enabled: $("#aclRecall", node).checked,
-          });
-          invalidatePool();
-          toast("窗口策略已保存", "ok");
-          go("acl");
-        });
-      });
-    }
-
-    const scopeSave = $("#aclScopeSave", node);
-    if (scopeSave) {
-      scopeSave.addEventListener("click", async () => {
-        const values = {};
-        SCOPE_SWITCHES.forEach((row) => {
-          const input = $('[data-scope-control="' + row[0] + '"]', node);
-          if (input) values[row[0]] = input.checked;
-        });
-        await withBusy("正在保存…", async () => {
-          await apiPost("/config/module/update", { module: "scope_control", values });
-          invalidatePool();
-          toast("范围开关已保存", "ok");
-          go("acl");
-        });
-      });
-    }
+    applyPendingPerformanceFocus(node);
   },
 });
+
+function applyPendingPerformanceFocus(rootNode) {
+  if (!state.pendingViewFocus || state.pendingViewFocus.viewId !== "performance") return;
+  const target = compact(state.pendingViewFocus.target);
+  state.pendingViewFocus = null;
+  const scope = rootNode || $("#content");
+  if (!scope || !target) return;
+
+  if (target.startsWith("tier:")) {
+    const tierId = target.slice(5);
+    const cardEl = $('[data-perf-tier="' + tierId.replace(/["\\]/g, "\\$&") + '"]', scope);
+    if (cardEl) {
+      requestAnimationFrame(() => {
+        try { cardEl.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "center" }); } catch (err) { /* 忽略 */ }
+        cardEl.classList.remove("is-search-hit");
+        void cardEl.offsetWidth;
+        cardEl.classList.add("is-search-hit");
+        window.setTimeout(() => cardEl.classList.remove("is-search-hit"), 2200);
+        if (typeof cardEl.focus === "function") {
+          try { cardEl.focus({ preventScroll: true }); } catch (err) { /* 忽略 */ }
+        }
+      });
+    }
+    return;
+  }
+
+  if (target.startsWith("param:")) {
+    const paramKey = target.slice(6);
+    const advDetails = $("#perfAdvancedDetails", scope);
+    if (advDetails) {
+      if (typeof advDetails.__cancelSmoothAnim === "function") advDetails.__cancelSmoothAnim();
+      advDetails.open = true;
+      perfUiState.advancedOpen = true;
+    }
+    const safeKey = paramKey.replace(/["\\]/g, "\\$&");
+    const paramEl = $('[data-perf-param="' + safeKey + '"]', scope);
+    if (paramEl) {
+      requestAnimationFrame(() => {
+        try { paramEl.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "center" }); } catch (err) { /* 忽略 */ }
+        $$(".perf-param.is-search-hit", scope).forEach((el) => el.classList.remove("is-search-hit"));
+        void paramEl.offsetWidth;
+        paramEl.classList.add("is-search-hit");
+        window.setTimeout(() => paramEl.classList.remove("is-search-hit"), 2200);
+        const focusable =
+          typeof paramEl.querySelector === "function"
+            ? paramEl.querySelector("[data-perf-input]:not([disabled]), input:not([disabled]), select:not([disabled]), button:not([disabled])")
+            : null;
+        if (focusable && typeof focusable.focus === "function") {
+          try { focusable.focus({ preventScroll: true }); } catch (err) { /* 忽略 */ }
+        }
+      });
+    }
+  }
+}
 
 /* ============================================================
    启动
@@ -4403,6 +6704,8 @@ function bindShell() {
     applyTheme(state.theme === "dark" ? "light" : "dark");
   });
 
+  const drawerNode = $("#drawer");
+  if (drawerNode && !drawerNode.classList.contains("is-open")) drawerNode.inert = true;
   $("#drawerClose").addEventListener("click", closeDrawer);
   $("#scrim").addEventListener("click", closeDrawer);
   $("#assemblyViewerClose")?.addEventListener("click", closeAssemblyViewer);
@@ -4419,6 +6722,8 @@ function bindShell() {
     refresh();
   });
 
+  initConfigSearch();
+
   const modeToggle = $("#modeToggle");
   if (modeToggle) {
     modeToggle.addEventListener("click", () => {
@@ -4429,11 +6734,19 @@ function bindShell() {
   }
 
   const search = $("#globalSearch");
+  let globalSearchComposing = false;
+  search.addEventListener("compositionstart", () => { globalSearchComposing = true; });
+  search.addEventListener("compositionend", () => { globalSearchComposing = false; });
   search.addEventListener("keydown", (event) => {
+    if (globalSearchComposing || (event && (event.isComposing || event.keyCode === 229))) return;
     if (event.key !== "Enter") return;
     const value = search.value.trim();
     if (!value) return;
-    state.filters = { scope: "", q: value, visibility: "", lifecycle: "", memoryType: "", target: "" };
+    if (state.view === "inspect") {
+      state.filters.q = value;
+    } else {
+      state.filters = { scope: "", q: value, visibility: "", lifecycle: "", memoryType: "", target: "" };
+    }
     go("inspect");
   });
 
@@ -4444,6 +6757,14 @@ function bindShell() {
   });
 
   document.addEventListener("click", (event) => {
+    const peopleLink =
+      event && event.target && typeof event.target.closest === "function"
+        ? event.target.closest('a[data-people-link], a[href^="./people.html"]')
+        : null;
+    if (peopleLink && typeof peopleLink.setAttribute === "function") {
+      peopleLink.setAttribute("href", peopleHref());
+      return;
+    }
     const target = event.target.closest("[data-goto]");
     if (!target) return;
     const view = target.dataset.goto;
@@ -4472,12 +6793,14 @@ function bindShell() {
   });
 
   document.addEventListener("keydown", (event) => {
+    if (event && (event.isComposing || event.keyCode === 229)) return;
+    if (configSearchState.open) return;
     if (event.key === "Escape" && !$("#assemblyViewer")?.hidden) {
       event.preventDefault();
       closeAssemblyViewer();
       return;
     }
-    if (state.mode === "cinema" && state.view === "overview") {
+    if (state.mode === "cinema" && state.view === "overview" && !isEditableElement(event.target)) {
       const searchBox = $("#terminalSearch");
       if (event.key === "/" && document.activeElement !== searchBox) {
         event.preventDefault();
@@ -4488,7 +6811,6 @@ function bindShell() {
       const nextColumn = $("[data-terminal-column-next]");
       const prevRecord = $("[data-terminal-prev]");
       const nextRecord = $("[data-terminal-next]");
-      const records = $$("#terminalFeed .terminal-record:not([hidden])");
       if (event.key === "ArrowLeft" && prevColumn) {
         event.preventDefault();
         prevColumn.click();
@@ -4515,12 +6837,87 @@ function bindShell() {
         return;
       }
     }
-    if (event.key === "Escape") {
+    if (event.key === "Escape" && !event.defaultPrevented) {
       closeDrawer();
       const box = $(".lightbox");
-      if (box) box.remove();
+      if (box) closeLightbox(box);
     }
   });
+}
+
+function currentPageHash() {
+  if (typeof location !== "undefined" && location && typeof location.hash === "string") {
+    return location.hash;
+  }
+  if (typeof window !== "undefined" && window && window.location && typeof window.location.hash === "string") {
+    return window.location.hash;
+  }
+  return "";
+}
+
+function parseDeepLinkParams(options) {
+  const preferHash = Boolean(options && options.preferHash);
+  const out = { view: "", module: "", field: "", focus: "" };
+  try {
+    const search = currentPageSearch();
+    if (search && typeof URLSearchParams === "function") {
+      const params = new URLSearchParams(search);
+      out.view = compact(params.get("view"));
+      out.module = compact(params.get("module"));
+      out.field = compact(params.get("field"));
+      out.focus = compact(params.get("focus"));
+    }
+  } catch (error) { /* 忽略非法查询串 */ }
+  try {
+    const rawHash = compact(currentPageHash()).replace(/^#\/?/, "");
+    if (rawHash) {
+      const qIdx = rawHash.indexOf("?");
+      const head = qIdx >= 0 ? rawHash.slice(0, qIdx) : rawHash;
+      const hashQuery = qIdx >= 0 ? rawHash.slice(qIdx + 1) : "";
+      if (head.includes("=") && typeof URLSearchParams === "function") {
+        const hp = new URLSearchParams(head);
+        if (preferHash || !out.view) out.view = compact(hp.get("view")) || out.view;
+        if (preferHash || !out.module) out.module = compact(hp.get("module")) || out.module;
+        if (preferHash || !out.field) out.field = compact(hp.get("field")) || out.field;
+        if (preferHash || !out.focus) out.focus = compact(hp.get("focus")) || out.focus;
+      } else if (/^[a-z0-9_-]+$/i.test(head) && (preferHash || !out.view)) {
+        out.view = head;
+        if (preferHash) {
+          out.module = "";
+          out.field = "";
+          out.focus = "";
+        }
+      }
+      if (hashQuery && typeof URLSearchParams === "function") {
+        const qp = new URLSearchParams(hashQuery);
+        if (preferHash || !out.view) out.view = compact(qp.get("view")) || out.view;
+        if (preferHash || !out.module) out.module = compact(qp.get("module")) || out.module;
+        if (preferHash || !out.field) out.field = compact(qp.get("field")) || out.field;
+        if (preferHash || !out.focus) out.focus = compact(qp.get("focus")) || out.focus;
+      }
+    }
+  } catch (error) { /* 忽略非法 hash */ }
+  return out;
+}
+
+function applyDeepLinkState(deepLink) {
+  if (!deepLink || !deepLink.view || !VIEWS[deepLink.view] || VIEWS[deepLink.view].hidden) return "";
+  if (deepLink.view === "config") {
+    if (deepLink.module) state.configModule = deepLink.module;
+    if (deepLink.module && deepLink.field) {
+      configSearchState.pendingTarget = {
+        moduleId: deepLink.module,
+        fieldKey: deepLink.field,
+        isAdvanced: false,
+      };
+    }
+    if (deepLink.focus) {
+      state.pendingViewFocus = { viewId: "config", target: deepLink.focus };
+    }
+  } else if (deepLink.focus) {
+    state.pendingViewFocus = { viewId: deepLink.view, target: deepLink.focus };
+  }
+  return deepLink.view;
 }
 
 async function boot() {
@@ -4528,19 +6925,44 @@ async function boot() {
   applyTheme(state.theme, { persist: false });
   applyMode(state.mode);
   renderRail();
+  bindBridgeContext();
   setRailStatus("loading", "正在连接…");
 
+  const deepLink = parseDeepLinkParams();
   const initial = document.documentElement.dataset.initialNav;
-  const target = state.mode === "cinema" ? "overview" : (initial && VIEWS[initial] ? initial : "overview");
+  let target = state.mode === "cinema" ? "overview" : (initial && VIEWS[initial] ? initial : "overview");
+  const deepTarget = applyDeepLinkState(deepLink);
+  if (deepTarget) {
+    target = deepTarget;
+  }
 
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("hashchange", () => {
+      if (!state.ready) return;
+      const nextDeep = parseDeepLinkParams({ preferHash: true });
+      const nextView = applyDeepLinkState(nextDeep);
+      if (nextView && (nextView !== state.view || nextDeep.focus || nextDeep.field)) {
+        go(nextView);
+      }
+    });
+  }
+
+  let prefsLoaded = false;
   try {
     await apiGet("/stats");
     setRailStatus("ok", "已连接");
     // 2.6.6：浏览器存储被清过也能恢复上次的深色/浅色选择
     const prefs = await apiGet("/ui-preferences").catch(() => null);
-    if (prefs && typeof prefs.dark_mode === "boolean") {
-      const want = prefs.dark_mode ? "dark" : "light";
-      if (want !== state.theme) applyTheme(want, { persist: false });
+    if (prefs) {
+      prefsLoaded = true;
+      if (typeof prefs.palette === "string") applyPalette(prefs.palette);
+      if (typeof prefs.dark_mode === "boolean" && prefs.dark_mode_saved !== false) {
+        const want = prefs.dark_mode ? "dark" : "light";
+        state.explicitTheme = want;
+        if (!state.manualThemeToggled && want !== state.theme) {
+          applyTheme(want, { persist: false });
+        }
+      }
     }
   } catch (error) {
     setRailStatus("bad", "连接失败");
@@ -4549,7 +6971,7 @@ async function boot() {
   state.ready = true;
   await go(target);
   // 配色放最后：不阻塞首屏，失败也不影响面板可用
-  syncPalette();
+  if (!prefsLoaded) syncPalette();
 }
 
 if (document.readyState === "loading") {

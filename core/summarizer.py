@@ -9,6 +9,7 @@ from difflib import SequenceMatcher
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from .forward_extractor import strip_forward_digest_segments, timeline_row_has_forward
 from .local_time import local_tz, timezone_name
 from .models import clean_text, json_dumps, json_loads
 from .assertions import (
@@ -355,10 +356,76 @@ class MemorySummarizer:
         """Citation findings that downgrade the memory instead of rejecting it."""
         return list(payload.get("_validation_warnings") or [])
 
+    def style_warnings(self, payload: dict[str, Any]) -> list[str]:
+        """Advisory style notices that never bury a grounded summary in pending."""
+        return list(payload.get("_style_warnings") or [])
+
+    def repairable_style_warnings(self, payload: dict[str, Any]) -> list[str]:
+        """Style notices that merit at most one lightweight repair pass."""
+        return list(payload.get("_repairable_style_warnings") or [])
+
     def summary_quality(self, payload: dict[str, Any]) -> str:
         if self.validation_errors(payload) or payload.get("_quality_warnings"):
             return "low"
         return "no_memory" if payload.get("outcome") == "no_memory" else "normal"
+
+    _GENERIC_PERSON_PLACEHOLDERS = ("某用户", "某人", "某群成员", "用户说", "对方说", "有人")
+    _GENERIC_SPEAKER_LABELS = frozenset(
+        {"未知", "用户", "群成员", "某人", "某用户", "某群成员", "bot", "self", "unknown"}
+    )
+    _COLLECTIVE_MEMBER_RE = re.compile(r"(?<!某)群成员")
+
+    @classmethod
+    def _has_explicit_participant_mention(
+        cls,
+        summary: str,
+        rows: list[dict[str, Any]],
+    ) -> bool:
+        folded_summary = clean_text(summary, 2000).casefold()
+        if not folded_summary:
+            return False
+        for row in rows:
+            event_type = clean_text(row.get("event_type"), 40)
+            subject_id = clean_text(row.get("subject_id"), 120)
+            if event_type == "bot_response" or subject_id.casefold() == "self":
+                continue
+            raw_metadata = row.get("metadata")
+            metadata = raw_metadata if isinstance(raw_metadata, dict) else json_loads(raw_metadata, {})
+            metadata = metadata if isinstance(metadata, dict) else {}
+            candidates = (
+                clean_text(metadata.get("sender_name"), 120),
+                clean_text(metadata.get("participant_user_name"), 120),
+                clean_text(row.get("subject_name"), 120),
+                subject_id,
+            )
+            for ident in candidates:
+                folded = ident.casefold()
+                if not folded or folded in cls._GENERIC_SPEAKER_LABELS:
+                    continue
+                if folded in folded_summary:
+                    return True
+        return False
+
+    @classmethod
+    def _detect_generic_person_style_warning(
+        cls,
+        summary: str,
+        rows: list[dict[str, Any]],
+    ) -> str:
+        if not summary:
+            return ""
+        raw_corpus = "\n".join(clean_text(row.get("content"), 700) for row in rows)
+        has_anonymous = any(
+            term in summary and term not in raw_corpus
+            for term in cls._GENERIC_PERSON_PLACEHOLDERS
+        )
+        has_collective_without_identity = bool(
+            cls._COLLECTIVE_MEMBER_RE.search(summary)
+            and not cls._has_explicit_participant_mention(summary, rows)
+        )
+        if has_anonymous or has_collective_without_identity:
+            return "摘要正文含泛指人物，建议改用原文昵称或稳定 ID"
+        return ""
 
     def _transcript_lines_and_rows(
         self,
@@ -385,7 +452,11 @@ class MemorySummarizer:
             if not original_content or original_content == "<<PRIVATE_COMPANION_SPLIT>>":
                 continue
             content, injection_flag = self._sanitize_untrusted_content(original_content, self.max_input_chars)
-            routine_marker = self._looks_like_routine_check_text(original_content)
+            has_forward = event_type != "bot_response" and timeline_row_has_forward(row, metadata)
+            own_original = strip_forward_digest_segments(original_content) if has_forward else original_content
+            own_content = strip_forward_digest_segments(content) if has_forward else content
+            forward_only = bool(has_forward and (metadata.get("forward_only") or not own_original.strip()))
+            routine_marker = bool(own_original.strip()) and self._looks_like_routine_check_text(own_original)
             item = {
                 "event_id": clean_text(row.get("id"), 160),
                 "message_id": row.get("message_id") or metadata.get("message_id") or row.get("id"),
@@ -413,16 +484,34 @@ class MemorySummarizer:
                 }
             if len(str(row.get("content") or "")) > len(original_content):
                 item["content_truncated"] = True
-            if event_type != "bot_response" and self._looks_like_user_correction_text(content):
+            if has_forward:
+                item["has_forward"] = True
+            if forward_only:
+                item["turn_hint"] = "forwarded_chat_log"
+                item["summary_hint"] = (
+                    "本条是用户转发/分享的外部合并转发聊天记录，不代表当前用户本人说过的话。"
+                    "请记录为用户分享给角色的外部记录或话题背景，严禁把转发记录中第三方人物的话语、偏好或身份属性归属给当前用户本人。"
+                )
+            elif event_type != "bot_response" and own_content.strip() and self._looks_like_user_correction_text(own_content):
                 item["turn_hint"] = "user_correction"
                 item["summary_hint"] = "这是一条用户纠正，只能用于修正同一话题的前文；不要扩散到无关记忆。"
             elif routine_marker:
                 item["turn_hint"] = "routine_check_marker"
                 item["summary_hint"] = "这是例行检查/查岗开始信号；它本身是习惯线索，后续几轮更重要。"
                 routine_check_window = 6
-            elif routine_check_window > 0 and self._has_routine_check_detail_value(content):
+            elif routine_check_window > 0 and own_content.strip() and self._has_routine_check_detail_value(own_content):
                 item["turn_hint"] = "routine_check_detail"
                 item["summary_hint"] = "这是例行检查后的具体内容；需要保留检查对象、检查结果、异常、已处理事项或待办。"
+            elif has_forward:
+                item["turn_hint"] = "forwarded_chat_log"
+                item["summary_hint"] = (
+                    "本条附带用户转发/分享的外部合并转发聊天记录。"
+                    "请区分用户本人的附言与转发记录中的第三方内容，严禁把第三方言行或属性归属给当前用户本人。"
+                )
+            if has_forward and not forward_only and item.get("turn_hint") != "forwarded_chat_log":
+                item["forward_note"] = (
+                    "本条附带用户转发的外部聊天记录，其中第三方人物的言行与属性不得归属给当前用户本人。"
+                )
             if injection_flag:
                 # P2：内容本身已降级为不可执行引用，risk_hint 与处理结果保持一致。
                 item["risk_hint"] = "possible_prompt_injection_or_role_override"
@@ -497,6 +586,7 @@ class MemorySummarizer:
             "11. 不要把用户纠正句复制到多个无关主题里；纠正后的事实只保留一处，并且必须写清被纠正对象。\n"
             "12. turn_hint=routine_check_marker 只说明用户有例行检查/查岗习惯；不要只写“用户每晚会例行检查”。真正要保留的是随后 turn_hint=routine_check_detail 的检查内容。\n"
             "13. 对例行检查后的内容，必须优先提炼“检查了什么、结果如何、有什么异常、是否已处理、还欠什么后续”；这些应进入 key_facts 或 routine_check_notes，方便之后问起时能想起具体检查项。\n"
+            "13b. turn_hint=forwarded_chat_log 或带 has_forward=true 的消息包含用户转发/分享的外部聊天记录，必须记录为用户分享/转发给角色的外部背景或谈资，严禁把转发记录中第三方人物说的话、偏好或身份属性当作当前用户本人说过的话或个人画像。\n"
             "14. 没有依据的内容不要编造；无法确认时就不要写成事实。\n"
             "14b. 转述时必须保留原文的肯定与否定表述：原文说“不喜欢/不去/没有”就不能写成“喜欢/去/有”，"
             "原文说“喜欢/去/有”也不能反向改写。改写句式可以，改写语义不行。\n"
@@ -551,7 +641,9 @@ class MemorySummarizer:
             "21. self_experience 是 Bot 自己的经历记忆，会跨会话、跨群可见，所以必须脱敏："
             "用第一人称写 40-80 字，只写我在这段对话里做了什么、感受到什么、留下什么印象；"
             "不得出现对方的名字、住址、联系方式、私密事件细节，不得复述别人的原话，"
-            "不得写只有本群或本人才知道的具体内容；没有值得记的就输出空字符串。\n\n"
+            "不得写只有本群或本人才知道的具体内容；没有值得记的就输出空字符串。\n"
+            "22. 摘要尽量保留原文已证实且当前可用的具体名词，例如早餐吃了蛋糕或收到一条围巾，"
+            "方便以后按话题查找。此项仍遵循上一条对 self_experience 的脱敏要求。\n\n"
             "输出前先在心里检查所有字段是否闭合、所有字符串是否使用双引号且已转义；"
             "请只输出一个 JSON 对象，不要 Markdown 代码围栏、不要解释、不要前后缀。格式：\n"
             "{\n"
@@ -695,7 +787,14 @@ class MemorySummarizer:
         # ``_validation_warnings`` and downgrades the memory to an evidence
         # candidate instead of discarding the conversation.
         errors: list[str] = list(self_fact_errors)
-        warnings: list[str] = list(self_fact_warnings) + list(assertion_warnings)
+        warnings: list[str] = list(self_fact_warnings)
+        style_warnings: list[str] = []
+        repairable_style_warnings: list[str] = []
+        for item in assertion_warnings:
+            if "超出每批上限" in item:
+                style_warnings.append(item)
+            else:
+                warnings.append(item)
         raw_facts = payload.get("key_facts") or payload.get("facts") or []
         raw_facts = raw_facts if isinstance(raw_facts, list) else [raw_facts]
         if len(raw_facts) > len(key_facts_with_refs):
@@ -731,8 +830,10 @@ class MemorySummarizer:
             cited = [row for row in rows if clean_text(row.get("id"), 160) in refs]
             if cited and self.citation_check(summary, cited)[0] == "unsupported":
                 warnings.append("摘要正文与所引用消息缺乏对应")
-        if any(term in summary for term in ("某用户", "某人", "有人", "用户说", "对方说", "群成员", "某群成员")):
-            warnings.append("摘要正文含泛指人物，建议改用原文昵称或稳定 ID")
+        generic_person_warning = self._detect_generic_person_style_warning(summary, rows)
+        if generic_person_warning:
+            style_warnings.append(generic_person_warning)
+            repairable_style_warnings.append(generic_person_warning)
         if payload.get("outcome") == "no_memory" and set(refs) != valid_ids:
             errors.append("no_memory 需要确认本次所有已阅读消息均无新增记忆价值")
         if injection_event_ids:
@@ -748,9 +849,13 @@ class MemorySummarizer:
             or canonical_injection_sanitized
             or persona_injection_sanitized
         )
+        deduped_warnings = list(dict.fromkeys(warnings))
+        deduped_style = list(dict.fromkeys(style_warnings))
         payload["_validation_errors"] = errors
-        payload["_quality_warnings"] = list(dict.fromkeys(warnings))
-        payload["_validation_warnings"] = list(dict.fromkeys(warnings))
+        payload["_quality_warnings"] = deduped_warnings
+        payload["_style_warnings"] = deduped_style
+        payload["_repairable_style_warnings"] = list(dict.fromkeys(repairable_style_warnings))
+        payload["_validation_warnings"] = list(dict.fromkeys([*deduped_warnings, *deduped_style]))
         payload["summary_refs"] = refs
         payload["no_memory_reason"] = clean_text(payload.get("no_memory_reason"), 500)
         payload.update(

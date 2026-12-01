@@ -98,10 +98,11 @@ async def test_extra_reader_does_not_reintroduce_unusable_memory(service, linkag
     ("scope_control", "private_recall_enabled"),
     ("private_companion_bridge", "enabled"),
 ])
-async def test_disabled_recall_is_not_bypassed_by_the_registered_reader(service, linkage, section, key):
+@pytest.mark.parametrize("query", ["", "上次说过的记忆"])
+async def test_disabled_recall_is_not_bypassed_by_the_registered_reader(service, linkage, section, key, query):
     await add_memory(service, "allowed")
     service.config.raw.setdefault(section, {})[key] = False
-    assert (await linkage._read(request()))["items"] == []
+    assert (await linkage._read({**request(), "query": query}))["items"] == []
 
 
 @pytest.mark.parametrize("changes", [{"kind": "group"}, {"account_id": ""}, {"session_id": "another-user"}])

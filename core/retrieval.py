@@ -9,8 +9,9 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Iterable, Mapping
 
+from .astrbot_compat import logger
 from .identity import session_target_id
 from .latency import (
     MAX_MODEL_CALL_TIMEOUT_MS,
@@ -29,6 +30,7 @@ from .models import (
     memory_embedding_text_hash,
 )
 from .profile_quality import PROFILE_MEMORY_TYPES, profile_quality_decision
+from .source_surface import SURFACE_MIXED, SURFACE_UNKNOWN, row_source_surface, resolve_surface_weight
 
 from .store import MemoryStore
 from .time_intent import TimeIntent
@@ -38,6 +40,10 @@ from .visibility import VisibilityPolicy
 _MMR_WHITESPACE_RE = re.compile(r"\s+")
 _MMR_LATIN_TOKEN_RE = re.compile(r"[a-z0-9_]{2,}")
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+#: Undeclared-but-valid surfaces already reported, so the warning fires once per
+#: process instead of once per recall.
+_SOURCE_SURFACE_WARNED: set[str] = set()
 
 
 @lru_cache(maxsize=512)
@@ -182,7 +188,7 @@ class RetrievalEngine:
         embedding_enabled: bool = False,
         embedding_candidate_limit: int = 1200,
         embedding_top_k: int = 32,
-        embedding_score_threshold: float = 0.34,
+        embedding_score_threshold: float = 0.30,
         embedding_weight: float = 0.55,
         embedding_timeout_ms: int = MAX_MODEL_CALL_TIMEOUT_MS,
         embedding_max_text_chars: int = 1200,
@@ -200,6 +206,10 @@ class RetrievalEngine:
         anchor_floor_enabled: bool = False,
         scope_bonus_scale: float = 0.2,
         mmr_redundancy_weight: float = 0.35,
+        source_surface_priority: str = "equal",
+        source_surface_weight: float = 1.0,
+        source_surface_weights: Mapping[str, float] | None = None,
+        source_surface_names: Iterable[str] | None = None,
         bm25_k1: float = 1.2,
         bm25_b: float = 0.75,
     ):
@@ -270,6 +280,37 @@ class RetrievalEngine:
         # R7：MMR 去冗余权重。0.16 太轻，高冗余的两条会一起进 top_k；
         # 默认 0.35 让「重复内容」在价值上明显低于「新信息」。
         self.mmr_redundancy_weight = max(0.0, min(1.0, float(mmr_redundancy_weight if mmr_redundancy_weight is not None else 0.35)))
+        # source_surface_*：按来源面（游戏内 / QQ / 第三方）区分主次。
+        # priority="equal"（默认）或 weight>=1.0 且没有显式权重表时完全不分主次，
+        # 评分与诊断串与旧版逐字节一致。names 是已注册来源名，未声明来源按 1.0
+        # 计权并记一条 warning，而不是被规则顺手降权。
+        self.source_surface_names = frozenset(
+            clean_text(name, 40).lower()
+            for name in (source_surface_names or ())
+            if clean_text(name, 40)
+        )
+        chosen = clean_text(source_surface_priority, 40).lower() or "equal"
+        if chosen != "equal" and chosen not in self.source_surface_names:
+            chosen = "equal"
+        self.source_surface_priority = chosen
+        try:
+            raw_surface_weight = float(source_surface_weight)
+        except (TypeError, ValueError):
+            raw_surface_weight = 1.0
+        if raw_surface_weight != raw_surface_weight:  # NaN
+            raw_surface_weight = 1.0
+        self.source_surface_weight = max(0.0, min(1.0, raw_surface_weight))
+        surface_weights: dict[str, float] = {}
+        for weight_name, weight_value in (source_surface_weights or {}).items():
+            key = clean_text(weight_name, 40).lower()
+            if not key:
+                continue
+            try:
+                surface_weights[key] = max(0.0, min(1.0, float(weight_value)))
+            except (TypeError, ValueError):
+                continue
+        self.source_surface_weights = surface_weights
+
         # R1：BM25 参数（k1 饱和、b 长度归一化）。b=0 会退化成纯词频，
         # 长文档会靠「什么词都有」占便宜，所以默认 b=0.75。
         self.bm25_k1 = max(0.0, min(8.0, float(bm25_k1 if bm25_k1 is not None else 1.2)))
@@ -562,9 +603,8 @@ class RetrievalEngine:
                 selected.append(item)
                 selected_ids.add(item.memory.id)
 
-        # Slot limits are diversity budgets rather than global hard limits.
-        # Only explicitly capped slots stay inside their budget during ranked
-        # fallback; other highly relevant memory types may still fill top_k.
+        # After giving every eligible slot room, fill any remaining places by
+        # relevance. Keep explicitly bounded slots inside their configured budget.
         if len(selected) < total:
             for item in ranked:
                 if len(selected) >= total:
@@ -617,6 +657,17 @@ class RetrievalEngine:
                 if omitted >= 3:
                     break
         blocked = slot_capped + blocked
+        reasons = [str(item.get("reason", "")) for item in blocked if isinstance(item, dict)]
+        path_info = getattr(self, "last_path_info", None)
+        if not isinstance(path_info, dict):
+            path_info = {}
+            self.last_path_info = path_info
+        path_info["filtered_candidate_count"] = sum(
+            1 for reason in reasons if not reason.startswith("slot_capped:")
+        )
+        path_info["keyword_hit_too_weak_count"] = sum(
+            1 for reason in reasons if "keyword_hit_too_weak" in reason
+        )
         return selected, blocked, {slot: items for slot, items in slot_map.items() if items}
 
     def start_latency_budget(self) -> None:
@@ -1598,19 +1649,23 @@ class RetrievalEngine:
             return True
         metadata = memory.metadata if isinstance(memory.metadata, dict) else {}
         candidate_ranges: list[tuple[datetime, datetime]] = []
-        start_at = self._parse_time(clean_text(metadata.get("start_at"), 80))
-        end_at = self._parse_time(clean_text(metadata.get("end_at"), 80))
-        if start_at is not None or end_at is not None:
-            start = start_at or end_at
-            end = end_at or start_at
-            if start is not None and end is not None:
-                if end <= start:
-                    end = start + timedelta(days=1)
-                candidate_ranges.append((start, end))
-        for value in (memory.occurred_at, memory.created_at, memory.updated_at):
-            dt = self._parse_time(value)
-            if dt is not None:
-                candidate_ranges.append((dt, dt + timedelta(seconds=1)))
+        for start_key, end_key in (("start_at", "end_at"), ("source_start_at", "source_end_at")):
+            start_at = self._parse_time(clean_text(metadata.get(start_key), 80))
+            end_at = self._parse_time(clean_text(metadata.get(end_key), 80))
+            if start_at is not None or end_at is not None:
+                start = start_at or end_at
+                end = end_at or start_at
+                if start is not None and end is not None:
+                    if end <= start:
+                        end = start + timedelta(days=1)
+                    candidate_ranges.append((start, end))
+        # Match actual event occurrence time (falling back to created_at only
+        # when occurred_at is absent). Never include updated_at: background
+        # decay/maintenance touches updated_at on old memories and must not
+        # pull last month's records into "today".
+        occurred_dt = self._parse_time(memory.occurred_at) or self._parse_time(memory.created_at)
+        if occurred_dt is not None:
+            candidate_ranges.append((occurred_dt, occurred_dt + timedelta(seconds=1)))
         if not candidate_ranges:
             return False
         return any(start < window_end and end > window_start for start, end in candidate_ranges)
@@ -2219,13 +2274,23 @@ class RetrievalEngine:
             return []
         cache_key = (self.embedding_provider_id, text)
         entry = self._query_vector_cache.get(cache_key)
-        if entry is None:
-            return []
-        stored_at, vector = entry
-        if time.monotonic() - stored_at > self.query_vector_cache_ttl_seconds:
+        if entry is not None:
+            stored_at, vector = entry
+            if time.monotonic() - stored_at <= self.query_vector_cache_ttl_seconds:
+                return list(vector)
             self._query_vector_cache.pop(cache_key, None)
-            return []
-        return list(vector)
+        from .vector_search import get_shared_query_embedding
+
+        shared = get_shared_query_embedding(
+            self.embedding_provider,
+            self.embedding_provider_id,
+            text,
+            self.query_vector_cache_ttl_seconds,
+        )
+        if shared:
+            self._query_vector_cache[cache_key] = (time.monotonic(), list(shared))
+            return shared
+        return []
 
     def _store_query_vector(self, text: str, vector: list[float]) -> None:
         if self.query_vector_cache_ttl_seconds <= 0 or not text or not vector:
@@ -2235,6 +2300,14 @@ class RetrievalEngine:
         if len(self._query_vector_cache) > 64:
             oldest = min(self._query_vector_cache.items(), key=lambda item: item[1][0])[0]
             self._query_vector_cache.pop(oldest, None)
+        from .vector_search import put_shared_query_embedding
+
+        put_shared_query_embedding(
+            self.embedding_provider,
+            self.embedding_provider_id,
+            text,
+            vector,
+        )
 
     async def _call_embedding_provider(self, text: str) -> list[float]:
         provider = self.embedding_provider
@@ -2303,7 +2376,9 @@ class RetrievalEngine:
                 except TypeError:
                     payload = await maybe_wait(get_embeddings_batch, [text])
                 success = True
-                return self._first_vector(payload)
+                vector = self._first_vector(payload)
+                self._store_query_vector(text, vector)
+                return vector
             return []
         except Exception as exc:
             error = self._describe_exception(exc)
@@ -3265,6 +3340,16 @@ class RetrievalEngine:
             return f"acl_denied:{owner[0]}:{owner[1]}->{reader[0]}:{reader[1]}"
         return ""
 
+    @staticmethod
+    def _is_acl_overridable_visibility_reason(memory: MemoryRecord, default_reason: str) -> bool:
+        if default_reason in {"other_group_public", "other_private_pair", "private_pair_not_current_private"}:
+            return True
+        # When both private users carry explicit_linked person bindings pointing
+        # to different people, VisibilityPolicy.is_visible() short-circuits with
+        # "other_person" before reaching "other_private_pair". Explicit ACL
+        # rules between their windows must still apply to private_pair rows.
+        return default_reason == "other_person" and memory.visibility == "private_pair"
+
     def _acl_visibility_reason(
         self,
         memory: MemoryRecord,
@@ -3272,7 +3357,7 @@ class RetrievalEngine:
         default_reason: str,
         acl_state: dict[str, object],
     ) -> str:
-        if default_reason not in {"other_group_public", "other_private_pair", "private_pair_not_current_private"}:
+        if not self._is_acl_overridable_visibility_reason(memory, default_reason):
             return ""
         owner = self._memory_owner(memory)
         reader = self._reader_window(ctx)
@@ -3288,6 +3373,8 @@ class RetrievalEngine:
         allow_pairs = acl_state.get("allow", set())
         if pair in allow_pairs:
             return f"acl_allowed:{owner[0]}:{owner[1]}->{reader[0]}:{reader[1]}"
+        if default_reason == "other_person":
+            return ""
         policies = acl_state.get("policies", {})
         owner_policy = self._acl_policy_for(policies, owner)
         reader_policy = self._acl_policy_for(policies, reader)
@@ -3304,7 +3391,7 @@ class RetrievalEngine:
         default_reason: str,
         acl_state: dict[str, object],
     ) -> str:
-        if default_reason not in {"other_group_public", "other_private_pair", "private_pair_not_current_private"}:
+        if not self._is_acl_overridable_visibility_reason(memory, default_reason):
             return ""
         owner = self._memory_owner(memory)
         reader = self._reader_window(ctx)
@@ -3776,6 +3863,49 @@ class RetrievalEngine:
             return 0.0
         return min(0.12, 0.08 * (len(route_families) - 1))
 
+    def _source_surface_weight(self, memory: MemoryRecord) -> tuple[float, str]:
+        """Return (score_multiplier, surface) for this record's source surface.
+
+        The multiplier is 1.0 -- and the surface is "" -- whenever weighting is
+        off, so the caller stays byte-identical to the pre-weighting behaviour.
+        Rows without a usable surface, ``mixed`` rows and undeclared-but-valid
+        names are never discounted: the first two carry no single origin, and an
+        undeclared surface never opted into the priority rule. The latter is
+        reported once as a warning instead of being silently demoted.
+        """
+        if (
+            not self.source_surface_weights
+            and (self.source_surface_priority == "equal" or self.source_surface_weight >= 1.0)
+        ):
+            return 1.0, ""
+        metadata = memory.metadata if isinstance(memory.metadata, dict) else {}
+        surface = row_source_surface({"metadata": metadata})
+        if not surface or surface in {SURFACE_MIXED, SURFACE_UNKNOWN}:
+            return 1.0, ""
+        if self.source_surface_names and surface not in self.source_surface_names:
+            self._warn_undeclared_surface(surface)
+            return 1.0, ""
+        weight = resolve_surface_weight(
+            surface,
+            priority=self.source_surface_priority,
+            weight=self.source_surface_weight,
+            weights=self.source_surface_weights,
+            registered=self.source_surface_names or None,
+        )
+        return weight, surface
+
+    def _warn_undeclared_surface(self, surface: str) -> None:
+        """Report an undeclared surface once per process (never per candidate)."""
+        if surface in _SOURCE_SURFACE_WARNED:
+            return
+        _SOURCE_SURFACE_WARNED.add(surface)
+        logger.warning(
+            "[MemoryCompanion] 来源面 %s 未在 source_surfaces 中声明：按 1.0 计权（不降权）。"
+            "已声明：%s",
+            surface,
+            ",".join(sorted(self.source_surface_names)) or "-",
+        )
+
     def _score(
         self,
         memory: MemoryRecord,
@@ -3891,6 +4021,12 @@ class RetrievalEngine:
         # 向量/多路召回证据才可能走到这里，importance 只按弱证据权重 0.28 计。
         lifecycle = lifecycle if lifecycle is not None else evaluate_memory_lifecycle(memory, ctx)
         score = apply_lifecycle_score(score, lifecycle)
+        source_weight, source_surface = self._source_surface_weight(memory)
+        if source_weight < 1.0:
+            score = score * source_weight
+            source_reason = f";source={source_surface};w={source_weight:.2f}"
+        else:
+            source_reason = ""
         # relax：proactive_message（主动消息原文）类记忆评分降权（默认 1.0 不降权，行为与历史版本一致）。
         if self.proactive_message_score_penalty < 1.0 and clean_text(memory.memory_type, 120).lower() == "proactive_message":
             score = score * self.proactive_message_score_penalty
@@ -3903,6 +4039,7 @@ class RetrievalEngine:
             f"reinforcement={lifecycle.reinforcement:.2f};{lifecycle.reason}"
             f"routes={'+'.join(sorted(route_families)) or '-'};route_bonus={route_bonus:.2f};"
             f"person={person_bonus:.2f}"
+            f"{source_reason}"
         )
 
     @staticmethod

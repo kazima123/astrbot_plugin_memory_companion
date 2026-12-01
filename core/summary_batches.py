@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
 import hashlib
 import secrets
 from datetime import datetime, timedelta, timezone
@@ -15,10 +16,25 @@ class SummaryBatchStore:
     """Batch queue state; the store owns the transaction and the clock."""
 
     BUDGET_RETRY_REASON = "budget"
+    TRANSIENT_RETRY_REASON = "transient"
+
+    @contextmanager
+    def _summary_read_conn(self):
+        """Use the store's non-blocking dedicated reader when available."""
+        read_conn = getattr(self, "_read_conn_sync", None)
+        if callable(read_conn):
+            with read_conn() as conn:
+                yield conn
+            return
+        with self._lock:
+            yield self._conn
 
     @staticmethod
-    def _summary_content_clause(*, unsummarized: bool = False) -> str:
+    def _summary_content_clause(*, unsummarized: bool = False, all_timeline_nonempty: bool = False) -> str:
         pending = "AND t.summarized_at=''" if unsummarized else ""
+        if all_timeline_nonempty:
+            return f"""EXISTS(SELECT 1 FROM summary_batch_events e JOIN timeline t ON t.id=e.event_id
+                WHERE e.batch_id=b.id {pending})"""
         return f"""EXISTS(SELECT 1 FROM summary_batch_events e JOIN timeline t ON t.id=e.event_id
             WHERE e.batch_id=b.id {pending}
               AND trim(COALESCE(t.content,''),char(9)||char(10)||char(13)||' ')<>'')"""
@@ -74,6 +90,8 @@ class SummaryBatchStore:
                 ON summary_batches(session_id, state, next_retry_at);
             CREATE INDEX IF NOT EXISTS idx_summary_batches_global_queue
                 ON summary_batches(state, next_retry_at, created_at, id, session_id);
+            CREATE INDEX IF NOT EXISTS idx_summary_batches_state_updated
+                ON summary_batches(state, updated_at);
             CREATE TABLE IF NOT EXISTS summary_batch_events (
                 event_id TEXT PRIMARY KEY REFERENCES timeline(id) ON DELETE CASCADE,
                 batch_id TEXT NOT NULL REFERENCES summary_batches(id) ON DELETE CASCADE
@@ -96,6 +114,10 @@ class SummaryBatchStore:
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_summary_batches_global_queue "
             "ON summary_batches(state, next_retry_at, created_at, id, session_id)"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_summary_batches_state_updated "
+            "ON summary_batches(state, updated_at)"
         )
 
     def _migrate_summary_batch_retry_state_sync(self) -> None:
@@ -335,8 +357,8 @@ class SummaryBatchStore:
     async def oldest_due_summary_batches(self, *, limit: int = 5) -> list[dict[str, Any]]:
         """Freeze a globally oldest bounded trial manifest, including one session's multiple batches."""
         def read():
-            with self._lock:
-                rows = self._conn.execute(
+            with self._summary_read_conn() as conn:
+                rows = conn.execute(
                     f"""SELECT b.* FROM summary_batches b
                         WHERE b.state IN ('pending','retry_pending')
                           AND EXISTS(SELECT 1 FROM summary_batch_events e WHERE e.batch_id=b.id)
@@ -436,12 +458,12 @@ class SummaryBatchStore:
     async def summary_recovery_sessions(self, *, limit=1, after_session_id="", exclude_session_ids=()):
         """Discover quiet sessions with due batches or unassigned originals."""
         def read():
-            with self._lock:
+            with self._summary_read_conn() as conn:
                 excluded = sorted(set(exclude_session_ids))
                 exclusion = ""
                 if excluded:
                     exclusion = "WHERE session_id NOT IN (" + ",".join("?" for _ in excluded) + ")"
-                rows = self._conn.execute(
+                rows = conn.execute(
                     f"""SELECT session_id, scope, MIN(created_at) AS created_at FROM (
                         SELECT b.session_id,b.scope,b.created_at FROM summary_batches b
                         WHERE b.state IN ('pending','retry_pending')
@@ -476,8 +498,8 @@ class SummaryBatchStore:
 
         def read():
             cutoff = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(timespec='seconds')
-            with self._lock:
-                calls = self._conn.execute(
+            with self._summary_read_conn() as conn:
+                calls = conn.execute(
                     'SELECT COUNT(*) FROM summary_batch_calls WHERE session_id=? AND automatic=1 AND attempted_at>?',
                     (session_id, cutoff),
                 ).fetchone()[0]
@@ -511,7 +533,7 @@ class SummaryBatchStore:
                 event_rows = self._conn.execute(
                     """
                     SELECT t.id, t.event_type, t.session_id, t.scope, t.subject_id, t.object_id,
-                           t.metadata
+                           t.bot_id, t.metadata
                     FROM summary_batch_events e
                     JOIN timeline t ON t.id=e.event_id
                     WHERE e.batch_id=?
@@ -531,6 +553,7 @@ class SummaryBatchStore:
                             "event_type": clean_text(row["event_type"], 40),
                             "session_id": clean_text(row["session_id"], 200),
                             "scope": clean_text(row["scope"], 40),
+                            "bot_id": clean_text(row["bot_id"], 120),
                             "subject_id": clean_text(row["subject_id"], 120),
                             "object_id": clean_text(row["object_id"], 120),
                             "metadata": (
@@ -683,6 +706,8 @@ class SummaryBatchStore:
         only_if_due=False,
         lease_token="",
         preserve_lease=None,
+        retry_reason="",
+        refund_automatic_call=False,
     ) -> bool:
         """Defer a batch, optionally preserving a newer lease or completion.
 
@@ -690,9 +715,13 @@ class SummaryBatchStore:
         can therefore be reserved or completed by the normal message path
         before recovery reports its validation result.  ``only_if_due`` makes
         that report conditional on the batch still being dispatchable at the
-        moment of the update.
+        moment of the update.  When ``refund_automatic_call`` is True (for
+        transient infrastructure errors), the call reserved for this attempt is
+        removed from the batch's quarantine counter while the caller holds its
+        lease. The reservation still counts toward the hourly provider budget.
         """
         owner_token = clean_text(lease_token, 160)
+        normalized_reason = "" if quarantine else clean_text(retry_reason, 80)
 
         def update():
             with self._lock, self._transaction_sync():
@@ -723,10 +752,15 @@ class SummaryBatchStore:
                         and current_owner == owner_token
                         and not quarantine
                     )
+                refund_sql = (
+                    "automatic_calls=MAX(0,automatic_calls-1),"
+                    if refund_automatic_call and owner_token and not quarantine else ""
+                )
                 cursor = self._conn.execute(
-                    f"UPDATE summary_batches SET state=?,last_error=?,next_retry_at=?,retry_reason='',lease_token=?,lease_expires_at=?,updated_at=? WHERE {where}",
+                    f"UPDATE summary_batches SET {refund_sql}state=?,last_error=?,next_retry_at=?,retry_reason=?,lease_token=?,lease_expires_at=?,updated_at=? WHERE {where}",
                     ('quarantined' if quarantine else 'retry_pending', clean_text(redact_sensitive_text(error), 1800),
-                     (datetime.now(timezone.utc) + timedelta(seconds=delay)).isoformat(timespec='seconds'),
+                     (datetime.now(timezone.utc) + timedelta(seconds=max(0, int(delay or 0)))).isoformat(timespec='seconds'),
+                     normalized_reason,
                      current_owner if keep_lease else '',
                      clean_text(row["lease_expires_at"], 40) if keep_lease and row else None,
                      utc_now(), *where_params),
@@ -1009,6 +1043,76 @@ class SummaryBatchStore:
         result["cutoff"] = cutoff
         return result
 
+    async def release_transient_quarantined_batches(
+        self,
+        *,
+        is_transient: Any,
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        """Unfreeze quarantined batches whose persisted last_error is a transient fault.
+
+        Unlike manual release (which drops batch ownership), transient recovery
+        keeps ``summary_batch_events`` intact whenever unsummarized events still
+        belong to the batch so the recovery dispatcher can immediately resume
+        summarizing those exact conversations without waiting for new messages.
+        Batches with non-transient or empty errors stay quarantined untouched.
+        """
+        max_release = max(1, int(limit or 100))
+
+        def recover() -> dict[str, Any]:
+            with self._lock, self._transaction_sync():
+                rows = self._conn.execute(
+                    "SELECT id, last_error FROM summary_batches "
+                    "WHERE state='quarantined' ORDER BY updated_at ASC, id"
+                ).fetchall()
+                scanned = len(rows)
+                released_ids: list[str] = []
+                retired_empty = 0
+                now_text = utc_now()
+                for row in rows:
+                    if len(released_ids) >= max_release:
+                        break
+                    batch_id = clean_text(row["id"], 160)
+                    last_error = clean_text(row["last_error"], 1800)
+                    if not batch_id or not last_error or not bool(is_transient(last_error)):
+                        continue
+                    has_pending_events = bool(
+                        self._conn.execute(
+                            "SELECT 1 FROM summary_batch_events e "
+                            "JOIN timeline t ON t.id=e.event_id "
+                            "WHERE e.batch_id=? AND t.summarized_at='' LIMIT 1",
+                            (batch_id,),
+                        ).fetchone()
+                    )
+                    if has_pending_events:
+                        self._conn.execute(
+                            "UPDATE summary_batches SET state='retry_pending',automatic_calls=0,"
+                            "repair_used=0,next_retry_at=NULL,retry_reason='',last_error='',"
+                            "lease_token='',lease_expires_at=NULL,updated_at=? "
+                            "WHERE id=? AND state='quarantined'",
+                            (now_text, batch_id),
+                        )
+                    else:
+                        self._conn.execute("DELETE FROM summary_batch_events WHERE batch_id=?", (batch_id,))
+                        self._conn.execute(
+                            "UPDATE summary_batches SET state='completed',automatic_calls=0,"
+                            "repair_used=0,next_retry_at=NULL,retry_reason='',last_error='',"
+                            "lease_token='',lease_expires_at=NULL,updated_at=? "
+                            "WHERE id=? AND state='quarantined'",
+                            (now_text, batch_id),
+                        )
+                        retired_empty += 1
+                    released_ids.append(batch_id)
+                return {
+                    "ok": True,
+                    "scanned": scanned,
+                    "released": len(released_ids),
+                    "retired_empty": retired_empty,
+                    "batch_ids": released_ids,
+                }
+
+        return await asyncio.to_thread(recover)
+
     async def finish_summary_batch(
         self,
         batch_id,
@@ -1057,17 +1161,17 @@ class SummaryBatchStore:
 
     async def summary_progress(self) -> dict[str, Any]:
         def read():
-            with self._lock:
-                counts = dict(self._conn.execute('SELECT state,COUNT(*) FROM summary_batches GROUP BY state').fetchall())
-                pending = self._conn.execute('''SELECT COUNT(*) FROM summary_batches b
+            with self._summary_read_conn() as conn:
+                counts = dict(conn.execute('SELECT state,COUNT(*) FROM summary_batches GROUP BY state').fetchall())
+                pending = conn.execute('''SELECT COUNT(*) FROM summary_batches b
                     WHERE b.state IN ('pending','retry_pending')
                     AND EXISTS(SELECT 1 FROM summary_batch_events e WHERE e.batch_id=b.id)''').fetchone()[0]
-                timeline = self._conn.execute('SELECT COUNT(*),MAX(created_at) FROM timeline').fetchone()
-                memories = self._conn.execute("SELECT COUNT(*),MAX(created_at) FROM memories WHERE memory_type='conversation_summary' AND review_status!='pending'").fetchone()
-                legacy = self._conn.execute('SELECT COUNT(*) FROM summary_failures').fetchone()[0]
+                timeline = conn.execute('SELECT COUNT(*),MAX(created_at) FROM timeline').fetchone()
+                memories = conn.execute("SELECT COUNT(*),MAX(created_at) FROM memories WHERE memory_type='conversation_summary' AND review_status!='pending'").fetchone()
+                legacy = conn.execute('SELECT COUNT(*) FROM summary_failures').fetchone()[0]
                 # Quarantined batches own their events permanently, so report
                 # how many raw events are frozen behind human review.
-                frozen = self._conn.execute('''SELECT COUNT(*) FROM summary_batch_events e
+                frozen = conn.execute('''SELECT COUNT(*) FROM summary_batch_events e
                     JOIN summary_batches b ON b.id=e.batch_id WHERE b.state='quarantined' ''').fetchone()[0]
                 return {'raw_events': timeline[0], 'last_recorded_at': timeline[1] or '',
                         'conversation_memories': memories[0], 'last_summary_at': memories[1] or '',
@@ -1081,36 +1185,57 @@ class SummaryBatchStore:
     async def summary_status_snapshot(self, *, max_events: int) -> dict[str, Any]:
         """Internal read-only snapshot; source identity never crosses the page API.
 
-        Read the queue, ownership and call ledger under one store lock. Do not
-        create batches, migrate failures, reserve calls or advance retry times.
+        Read the queue, ownership and call ledger under one consistent read
+        snapshot without blocking the store write lock. Do not create batches,
+        migrate failures, reserve calls or advance retry times.
         """
         def read():
-            with self._lock:
+            with self._summary_read_conn() as conn:
                 meaningful = "trim(COALESCE(t.content,''),char(9)||char(10)||char(13)||' ')<>''"
-                active = f"b.state IN ('pending','retry_pending') AND {self._summary_content_clause(unsummarized=True)}"
-                batches = [dict(row) for row in self._conn.execute(f"""
+                # 4 KiB partial index idx_timeline_empty_content covers empty rows;
+                # when zero empty rows exist (normal production state), raw_events and
+                # batch state counts skip reading 60 MiB of timeline.content pages.
+                empty_events = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM timeline "
+                        "WHERE trim(COALESCE(content,''),char(9)||char(10)||char(13)||' ')=''"
+                    ).fetchone()[0]
+                    or 0
+                )
+                all_nonempty = empty_events == 0
+                active = (
+                    "b.state IN ('pending','retry_pending') AND "
+                    f"{self._summary_content_clause(unsummarized=True, all_timeline_nonempty=all_nonempty)}"
+                )
+                batches = [dict(row) for row in conn.execute(f"""
                     SELECT b.*, {self._due_clause('b')} AS due
                     FROM summary_batches b WHERE {active} ORDER BY b.created_at,b.id
                     """, self._due_params()).fetchall()]
                 by_batch = {batch['id']: [] for batch in batches}
-                for row in self._conn.execute(f"""
-                    SELECT e.batch_id,t.id,t.event_type,t.session_id,t.scope,
-                           t.subject_id,t.object_id,t.metadata
-                    FROM summary_batch_events e JOIN timeline t ON t.id=e.event_id
-                    JOIN summary_batches b ON b.id=e.batch_id WHERE {active}
-                    ORDER BY e.batch_id,t.created_at,t.id
-                    """).fetchall():
-                    by_batch[row['batch_id']].append(dict(row))
+                if by_batch:
+                    batch_ids = list(by_batch.keys())
+                    for offset in range(0, len(batch_ids), 500):
+                        chunk = batch_ids[offset : offset + 500]
+                        placeholders = ",".join("?" for _ in chunk)
+                        for row in conn.execute(f"""
+                            SELECT e.batch_id,t.id,t.event_type,t.session_id,t.scope,
+                                   t.subject_id,t.object_id,t.bot_id,t.metadata
+                            FROM summary_batch_events e JOIN timeline t ON t.id=e.event_id
+                            WHERE e.batch_id IN ({placeholders})
+                            ORDER BY e.batch_id,t.created_at,t.id
+                            """, chunk).fetchall():
+                            by_batch[row['batch_id']].append(dict(row))
                 cutoff = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(timespec='seconds')
-                budgets = {row['session_id']: int(row['calls']) for row in self._conn.execute("""
+                budgets = {row['session_id']: int(row['calls']) for row in conn.execute("""
                     SELECT session_id,COUNT(*) AS calls FROM summary_batch_calls
                     WHERE automatic=1 AND attempted_at>? GROUP BY session_id
                     """, (cutoff,)).fetchall()}
                 originals = {}
-                for row in self._conn.execute(f"""
+                originals_content_clause = "" if all_nonempty else f"AND {meaningful}"
+                for row in conn.execute(f"""
                     SELECT t.id,t.event_type,t.session_id,t.scope,t.subject_id,t.object_id,
-                           t.metadata,t.occurred_at,t.created_at
-                    FROM timeline t WHERE t.summarized_at='' AND {meaningful}
+                           t.bot_id,t.metadata,t.occurred_at,t.created_at
+                    FROM timeline t WHERE t.summarized_at='' {originals_content_clause}
                       AND NOT EXISTS(SELECT 1 FROM summary_batch_events e WHERE e.event_id=t.id)
                     ORDER BY COALESCE(julianday(NULLIF(t.occurred_at,'')),
                         julianday(NULLIF(t.created_at,'')),0),t.created_at,t.id
@@ -1120,15 +1245,16 @@ class SummaryBatchStore:
                     window['total'] += 1
                     if len(window['rows']) < max(1, max_events):
                         window['rows'].append(dict(row))
-                counts = dict(self._conn.execute(f"""
+                counts = dict(conn.execute(f"""
                     SELECT b.state,COUNT(*) FROM summary_batches b
-                    WHERE {self._summary_content_clause()} GROUP BY b.state
+                    WHERE {self._summary_content_clause(all_timeline_nonempty=all_nonempty)} GROUP BY b.state
                     """).fetchall())
-                memories = dict(self._conn.execute("""SELECT CASE WHEN review_status IN ('auto','manual')
+                memories = dict(conn.execute("""SELECT CASE WHEN review_status IN ('auto','manual')
                         THEN 'adopted' ELSE review_status END AS status,COUNT(*) FROM memories
                     WHERE memory_type='conversation_summary' AND lifecycle!='archived'
                     GROUP BY status""").fetchall())
-                raw_events = self._conn.execute(f"SELECT COUNT(*) FROM timeline t WHERE {meaningful}").fetchone()[0]
+                total_events = int(conn.execute("SELECT COUNT(*) FROM timeline").fetchone()[0] or 0)
+                raw_events = max(0, total_events - empty_events)
                 return {'batches': batches, 'sources': by_batch, 'budgets': budgets,
                         'originals': originals, 'counts': counts, 'memories': memories,
                         'raw_events': int(raw_events)}

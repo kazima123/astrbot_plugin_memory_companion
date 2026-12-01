@@ -32,8 +32,13 @@ from .core.coordination_status import build_coordination_status, project_p6_stat
 from .core.identity import normalize_session_context_fields, parse_scope_from_session
 from .core.local_time import local_tz
 from .core.memory_atom import DURABILITY_LEVELS, SENSITIVITY_LEVELS, VALIDITY_STATUSES
-from .core.absorb import RELATION_SOURCE_USER, merge_relation_profile
-from .core.models import EntityRef, SessionContext, clean_text
+from .core.absorb import ADDRESS_MAX_CHARS, NOTE_MAX_CHARS, RELATION_MAX_CHARS
+from .core.acl_explain import (
+    build_effective_matrix_and_diagnostics,
+    build_evaluation_context,
+    evaluate_window_access,
+)
+from .core.models import SessionContext, clean_text
 from .core.operations import persist_runtime_config
 from .core.person_weight import clamp_weight
 from .core.store import MemoryStoreUnavailableError
@@ -80,6 +85,7 @@ ENDPOINT_FIELD_CONTRACT: dict[str, tuple[str, ...]] = {
         "reason",
         "daily_plan_enabled",
         "detail_enabled",
+        "role_state_managed",
         "bridge_available",
         "bridge_state",
         "bridge_reason",
@@ -89,6 +95,31 @@ ENDPOINT_FIELD_CONTRACT: dict[str, tuple[str, ...]] = {
         "actions",
     ),
     "/conversation-import/qq/capabilities": ("available", "adapters", "limits", "source"),
+    "/acl/matrix": (
+        "scope_control",
+        "visibility_defaults",
+        "windows",
+        "rules",
+        "policies",
+        "effective_pairs",
+        "diagnostics",
+    ),
+    "/acl/explain": (
+        "owner_scope",
+        "owner_id",
+        "reader_scope",
+        "reader_id",
+        "effective_allowed",
+        "effective_state",
+        "explicit_effect",
+        "explicit_rule_id",
+        "redundant_rule",
+        "conditional_note",
+        "reason_code",
+        "reason_zh",
+        "steps",
+        "suggested_actions",
+    ),
 }
 COMPANION_PERSONAL_FIELDS = ENDPOINT_FIELD_CONTRACT["/companion/personal-memory"]
 QQ_HISTORY_CAPABILITY_FIELDS = ENDPOINT_FIELD_CONTRACT["/conversation-import/qq/capabilities"]
@@ -161,7 +192,10 @@ UI_VIEW_ENDPOINTS = {
         "/retrieval/config/update",
         "/operations/diagnostics",
         "/operations/preset",
+        "/performance/tuning",
         "/maintenance",
+        "/maintenance/db_health",
+        "/maintenance/db_optimize",
         "/maintenance/audit/preview",
         "/maintenance/audit/status",
         "/maintenance/audit/apply",
@@ -184,8 +218,11 @@ UI_VIEW_ENDPOINTS = {
         "/import/livingmemory/preview",
         "/import/livingmemory/run",
         "/acl/matrix",
+        "/acl/explain",
         "/acl/upsert",
         "/acl/delete",
+        "/acl/policy/delete",
+        "/acl/batch",
     ),
 }
 
@@ -222,11 +259,18 @@ MEMORY_VISIBILITY_FILTERS = {
 }
 UI_ENDPOINT_EXPOSURE = {
     "/maintenance/summary_admission": {"exposure": "advanced", "reason": "管理员通过受保护的维护入口暂停、限量试跑或恢复记忆整理"},
+    "/maintenance/db_health": {"exposure": "visible", "reason": "管理员在维护与迁移面板查看数据库体积、向量精度分布与索引体检状态"},
+    "/maintenance/db_optimize": {"exposure": "visible", "reason": "管理员在维护与迁移面板执行一键数据库瘦身、旧向量精度转码与回收"},
+    "/performance/tuning": {"exposure": "visible", "reason": "在性能调优面板选择性能档位并微调数据库与检索性能参数"},
     "/ui/capabilities": {"exposure": "internal", "reason": "前端启动时用于自校验，不作为业务按钮"},
     "/memory/visibility": {"exposure": "compat", "reason": "由统一 memory/update 表单覆盖"},
     "/memory/lifecycle": {"exposure": "compat", "reason": "由统一 memory/update 表单覆盖"},
     "/acl": {"exposure": "compat", "reason": "当前权限拓扑使用聚合 matrix 端点"},
     "/acl/policy": {"exposure": "advanced", "reason": "保留给高级策略调用，普通拓扑按规则管理"},
+    "/maintenance/repair_group_names": {
+        "exposure": "advanced",
+        "reason": "管理员按需回填清洗历史 Group 对象字符串落盘的脏群名，默认 dry_run 预览并在执行前自动备份",
+    },
     "/coordination/status": {"exposure": "internal", "reason": "由个人记忆和统计投影聚合展示"},
     "/profiles": {"exposure": "compat", "reason": "旧 Bot profile 查询兼容入口"},
     "/user-memory-summary": {"exposure": "compat", "reason": "旧用户摘要工作区兼容入口"},
@@ -319,6 +363,7 @@ UI_READ_ENDPOINTS = frozenset(
         "/core-memory",
         "/acl",
         "/acl/matrix",
+        "/acl/explain",
         "/search",
         "/timeline",
         "/relations",
@@ -349,10 +394,12 @@ UI_READ_ENDPOINTS = frozenset(
         "/maintenance/audit/status",
         "/maintenance/summary_batches",
         "/maintenance/summary_status",
+        "/maintenance/db_health",
         "/import/livingmemory/preview",
         "/persona-state",
         # 双方法路由：GET 只读状态，POST 才落盘，按请求方法分档。
         "/operations/preset",
+        "/performance/tuning",
         "/maintenance/sleep",
     }
 )
@@ -368,7 +415,9 @@ UI_WRITE_ENDPOINTS = frozenset(
         "/core-memory/upsert",
         "/acl/upsert",
         "/acl/policy",
+        "/acl/policy/delete",
         "/acl/delete",
+        "/acl/batch",
         "/thread/status",
         "/config/module/update",
         "/retrieval/config/update",
@@ -380,12 +429,15 @@ UI_WRITE_ENDPOINTS = frozenset(
         "/portrait/migration",
         "/maintenance",
         "/maintenance/repair_livingmemory_content",
+        "/maintenance/repair_group_names",
         "/maintenance/release_summary_batch",
         "/maintenance/release_summary_batches",
         "/maintenance/summary_admission",
+        "/maintenance/db_optimize",
         "/ui-preferences/save",
         # 双方法路由的写分支（GET 分支只读，见 UI_READ_ENDPOINTS）。
         "/operations/preset",
+        "/performance/tuning",
         "/maintenance/sleep",
     }
 )
@@ -480,9 +532,12 @@ class PluginPageApi:
             ("/core-memory/upsert", self.core_memory_upsert, ["POST"], "MemoryCompanion core memory upsert"),
             ("/core-memory/delete", self.core_memory_delete, ["POST"], "MemoryCompanion core memory delete"),
             ("/acl", self.acl, ["GET"], "MemoryCompanion Page memory ACL rules"),
+            ("/acl/explain", self.acl_explain, ["GET"], "MemoryCompanion Page memory ACL access explain"),
             ("/acl/upsert", self.acl_upsert, ["POST"], "MemoryCompanion Page memory ACL upsert"),
             ("/acl/policy", self.acl_policy, ["POST"], "MemoryCompanion Page memory ACL policy"),
+            ("/acl/policy/delete", self.acl_policy_delete, ["POST"], "MemoryCompanion Page memory ACL policy reset"),
             ("/acl/delete", self.acl_delete, ["POST"], "MemoryCompanion Page memory ACL delete"),
+            ("/acl/batch", self.acl_batch, ["POST"], "MemoryCompanion Page memory ACL batch dry-run and apply"),
             ("/search", self.search, ["POST"], "MemoryCompanion Page search"),
             ("/timeline", self.timeline, ["GET"], "MemoryCompanion Page timeline"),
             ("/relations", self.relations, ["GET"], "MemoryCompanion Page relations"),
@@ -499,6 +554,7 @@ class PluginPageApi:
             ("/emotion/traces", self.emotion_traces, ["GET"], "MemoryCompanion redacted emotion trace list"),
             ("/coordination/status", self.coordination_status, ["GET"], "MemoryCompanion safe coordination status"),
             ("/operations/preset", self.operations_preset, ["GET", "POST"], "MemoryCompanion operations preset"),
+            ("/performance/tuning", self.performance_tuning, ["GET", "POST"], "MemoryCompanion performance tuning profiles"),
             ("/data/export", self.data_export, ["POST"], "MemoryCompanion portable data export"),
             ("/data/import/preview", self.data_import_preview, ["GET"], "MemoryCompanion portable data preview"),
             ("/data/import/run", self.data_import_run, ["POST"], "MemoryCompanion portable data import"),
@@ -530,12 +586,15 @@ class PluginPageApi:
             ("/maintenance/audit/apply", self.audit_apply, ["POST"], "MemoryCompanion memory audit apply"),
             ("/maintenance/audit/rollback", self.audit_rollback, ["POST"], "MemoryCompanion memory audit rollback"),
             ("/maintenance/repair_livingmemory_content", self.repair_livingmemory_content, ["POST"], "MemoryCompanion Page repair LivingMemory content"),
+            ("/maintenance/repair_group_names", self.repair_group_names, ["POST"], "MemoryCompanion Page repair legacy stringified group names"),
             ("/maintenance/clear_all", self.clear_all, ["POST"], "MemoryCompanion Page clear all memory data"),
             ("/maintenance/clear_scope", self.clear_scope, ["POST"], "MemoryCompanion Page clear scoped memory data"),
             ("/maintenance/release_summary_batch", self.release_summary_batch, ["POST"], "MemoryCompanion Page release quarantined summary batch"),
             ("/maintenance/summary_batches", self.summary_batches, ["GET"], "MemoryCompanion Page list quarantined summary batches"),
             ("/maintenance/summary_status", self.summary_status, ["GET"], "MemoryCompanion Page read-only recovery waits"),
             ("/maintenance/summary_admission", self.summary_admission, ["POST"], "MemoryCompanion Page control summary admission"),
+            ("/maintenance/db_health", self.db_health, ["GET"], "MemoryCompanion Page database health snapshot"),
+            ("/maintenance/db_optimize", self.db_optimize, ["POST"], "MemoryCompanion Page database shrink and optimize"),
             ("/maintenance/release_summary_batches", self.release_summary_batches, ["POST"], "MemoryCompanion Page bulk release quarantined summary batches"),
             ("/import/livingmemory/preview", self.import_preview, ["GET"], "MemoryCompanion Page import preview"),
             ("/import/livingmemory/run", self.import_run, ["POST"], "MemoryCompanion Page import run"),
@@ -1110,13 +1169,16 @@ class PluginPageApi:
         else:
             ui_style = "people"
         theme_name = str(config.get("appearance.theme", DEFAULT_THEME_NAME))
-        dark_mode = self._read_ui_preferences().get("dark_mode", True)
+        saved = self._read_ui_preferences()
+        dark_mode_saved = isinstance(saved.get("dark_mode"), bool)
+        dark_mode = saved["dark_mode"] if dark_mode_saved else True
         return self._ok(
             {
                 "ui_style": ui_style,
                 "palette": self._theme_key(theme_name),
                 "theme": theme_name,
                 "dark_mode": bool(dark_mode),
+                "dark_mode_saved": dark_mode_saved,
                 "available_palettes": list(THEME_NAME_TO_KEY.keys()),
             }
         )
@@ -1219,12 +1281,18 @@ class PluginPageApi:
             weight = self._strict_weight(raw_weight)
             if weight is None:
                 return self._err("weight 必须是 0-100 的整数", 400)
-        label, label_error = self._bounded_payload_text(payload, "label", 40, "称呼")
-        address, address_error = self._bounded_payload_text(payload, "address", 40, "关系")
-        note, note_error = self._bounded_payload_text(payload, "note", 80, "备注")
-        error = label_error or address_error or note_error
-        if error:
-            return self._err(error, 400)
+        relation_fields: dict[str, str] = {}
+        for key, limit, title in (
+            ("label", RELATION_MAX_CHARS, "关系"),
+            ("address", ADDRESS_MAX_CHARS, "称呼"),
+            ("note", NOTE_MAX_CHARS, "备注"),
+        ):
+            if payload.get(key) is None:
+                continue
+            value, error = self._bounded_payload_text(payload, key, limit, title)
+            if error:
+                return self._err(error, 400)
+            relation_fields[f"relation_{key}"] = value
         if weight is not None:
             await store.set_person_weight(
                 user_id=user_id,
@@ -1233,24 +1301,10 @@ class PluginPageApi:
                 bot_id=bot_id,
             )
         profile_updated = False
-        if label or address or note:
-            entity = EntityRef(kind="user", id=user_id)
-            existing = await store.identity_profile(platform=platform, entity=entity)
-            hint = {
-                "relation": label,
-                "address": address,
-                "note": note,
-                "source": RELATION_SOURCE_USER,
-            }
-            merged = merge_relation_profile(existing, hint)
-            if merged != existing:
-                await store.upsert_identity(
-                    platform=platform,
-                    entity=entity,
-                    profile=merged,
-                    confidence=0.9,
-                )
-                profile_updated = True
+        if relation_fields:
+            profile_updated = await store.set_person_panel_relation(
+                user_id=user_id, platform=platform, fields=relation_fields
+            )
         detail = await store.person_panel_detail(
             user_id=user_id,
             platform=platform,
@@ -1305,8 +1359,13 @@ class PluginPageApi:
 
     async def bots(self):
         """按 Bot 归属列出记忆条数，并尽量带上人格设定里的名字。"""
-        stats = await self.plugin.service.store.stats()
-        owners = stats.get("by_owner_bot") or {}
+        store = self.plugin.service.store
+        owner_counts_fn = getattr(store, "owner_bot_counts", None)
+        if callable(owner_counts_fn):
+            owners = await owner_counts_fn()
+        else:
+            stats = await store.stats()
+            owners = stats.get("by_owner_bot") or {}
         persona_name = self._current_persona_name()
         bots: list[dict[str, Any]] = []
         for key, count in owners.items():
@@ -1638,7 +1697,10 @@ class PluginPageApi:
 
     async def operations_preset(self):
         if request.method == "GET":
-            return self._ok({"preset": self.plugin.service.operation_preset_status()})
+            return self._ok({
+                "preset": self.plugin.service.operation_preset_status(),
+                "allowed_import_roots": self._allowed_import_roots_payload(),
+            })
         payload = await self._json()
         try:
             result = self.plugin.service.apply_operation_preset(clean_text(payload.get("preset"), 40))
@@ -1648,6 +1710,37 @@ class PluginPageApi:
         except Exception as exc:
             return self._err(f"应用预设失败: {exc}", 500)
 
+    async def performance_tuning(self):
+        """Read or update unified 5-tier performance profile and sparse overrides."""
+        if request.method == "GET":
+            try:
+                snapshot = await self.plugin.service.get_performance_tuning_snapshot()
+                return self._ok({"tuning": snapshot})
+            except Exception as exc:
+                return self._err(f"读取性能调优状态失败: {exc}", 500)
+        if self._dashboard_admin_state() == "denied":
+            return self._admin_required_response()
+        payload = await self._json()
+        raw_profile = payload.get("profile")
+        profile = clean_text(raw_profile, 32) if raw_profile is not None else None
+        raw_overrides = payload.get("overrides")
+        if raw_overrides is not None and not isinstance(raw_overrides, dict):
+            return self._err("overrides 必须是对象", 400)
+        preserve_overrides = bool(payload.get("preserve_overrides", True))
+        reset_overrides = bool(payload.get("reset_overrides", False))
+        try:
+            result = await self.plugin.service.apply_performance_tuning(
+                profile=profile,
+                overrides=raw_overrides,
+                preserve_overrides=preserve_overrides,
+                reset_overrides=reset_overrides,
+            )
+            return self._ok({"tuning": result})
+        except ValueError as exc:
+            return self._err(str(exc), 400)
+        except Exception as exc:
+            return self._err(f"应用性能调优失败: {exc}", 500)
+
     async def data_export(self):
         try:
             return self._ok({"data": await self.plugin.service.export_portable_data()})
@@ -1655,9 +1748,9 @@ class PluginPageApi:
             return self._err(f"导出失败: {exc}", 500)
 
     async def data_import_preview(self):
-        path = clean_text(request.args.get("path", ""), 2000)
+        path = self._strip_path_input(request.args.get("path", ""))
         if not path:
-            return self._err("path is required", 400)
+            return self._err("请填写可移植档案路径（path is required）", 400)
         try:
             return self._ok({"data": self.plugin.service.preview_portable_data(path)})
         except (OSError, ValueError) as exc:
@@ -1665,9 +1758,9 @@ class PluginPageApi:
 
     async def data_import_run(self):
         payload = await self._json()
-        path = clean_text(payload.get("path"), 2000)
+        path = self._strip_path_input(payload.get("path"))
         if not path:
-            return self._err("path is required", 400)
+            return self._err("请填写可移植档案路径（path is required）", 400)
         try:
             return self._ok({"data": await self.plugin.service.import_portable_data(path)})
         except (OSError, ValueError) as exc:
@@ -1897,76 +1990,206 @@ class PluginPageApi:
         except Exception as exc:
             return self._err(f"互动协同数据读取失败: {exc}", 500)
 
-    async def acl_matrix(self):
-        """Return all windows, ACL rules and policies in one shot for topology visualization."""
-        try:
-            store = self.plugin.service.store
-            scope_control = {
-                "private_capture_enabled": self.plugin.service.config.bool("scope_control.private_capture_enabled", True),
-                "group_capture_enabled": self.plugin.service.config.bool("scope_control.group_capture_enabled", True),
-                "private_recall_enabled": self.plugin.service.config.bool("scope_control.private_recall_enabled", True),
-                "group_recall_enabled": self.plugin.service.config.bool("scope_control.group_recall_enabled", True),
-                "private_topology_enabled": self.plugin.service.config.bool("scope_control.private_topology_enabled", True),
-                "group_topology_enabled": self.plugin.service.config.bool("scope_control.group_topology_enabled", True),
+    def _acl_visibility_defaults(self) -> dict[str, Any]:
+        cfg = self.plugin.service.config
+        return {
+            "enable_acl_rules": cfg.bool("visibility.enable_acl_rules", True),
+            "allow_group_public_in_private": cfg.bool("visibility.allow_group_public_in_private", False),
+            "allow_self_timeline_everywhere": cfg.bool("visibility.allow_self_timeline_everywhere", True),
+            "hide_pending_review": cfg.bool("visibility.hide_pending_review", True),
+            "protected_by_config_file": True,
+        }
+
+    def _acl_scope_control(self) -> dict[str, bool]:
+        cfg = self.plugin.service.config
+        return {
+            "private_capture_enabled": cfg.bool("scope_control.private_capture_enabled", True),
+            "group_capture_enabled": cfg.bool("scope_control.group_capture_enabled", True),
+            "private_recall_enabled": cfg.bool("scope_control.private_recall_enabled", True),
+            "group_recall_enabled": cfg.bool("scope_control.group_recall_enabled", True),
+            "private_topology_enabled": cfg.bool("scope_control.private_topology_enabled", True),
+            "group_topology_enabled": cfg.bool("scope_control.group_topology_enabled", True),
+        }
+
+    async def _load_acl_topology_snapshot(self) -> dict[str, Any]:
+        store = self.plugin.service.store
+        scope_control = self._acl_scope_control()
+        visibility_defaults = self._acl_visibility_defaults()
+        topology_scopes = {
+            scope for scope in ("private", "group")
+            if scope_control[f"{scope}_topology_enabled"]
+        }
+        buckets = await store.list_memory_buckets(
+            limit=200,
+            include_raw_events=self.plugin.service.config.bool(
+                "memory_injection.include_raw_events",
+                False,
+            ),
+            include_archive=True,
+        )
+        rules = await store.list_acl_rules(enabled_only=False)
+        policies = await store.list_acl_policies()
+        filtered_rules = [
+            {
+                "id": clean_text(r.get("id"), 120),
+                "owner_scope": clean_text(r.get("owner_scope"), 40),
+                "owner_id": clean_text(r.get("owner_id"), 160),
+                "reader_scope": clean_text(r.get("reader_scope"), 40),
+                "reader_id": clean_text(r.get("reader_id"), 160),
+                "effect": r.get("effect") or "allow",
+                "enabled": bool(r.get("enabled", True)),
             }
-            topology_scopes = {
-                scope for scope in ("private", "group")
-                if scope_control[f"{scope}_topology_enabled"]
+            for r in rules
+            if clean_text(r.get("owner_scope"), 40) in topology_scopes
+            and clean_text(r.get("reader_scope"), 40) in topology_scopes
+        ]
+        filtered_policies = [
+            {
+                "window_scope": clean_text(p.get("window_scope"), 40),
+                "window_id": clean_text(p.get("window_id"), 160),
+                "read_mode": p.get("read_mode") or ("blacklist" if clean_text(p.get("window_scope"), 40) == "group" else "whitelist"),
+                "share_mode": p.get("share_mode") or ("blacklist" if clean_text(p.get("window_scope"), 40) == "group" else "whitelist"),
+                "capture_enabled": p.get("capture_enabled"),
+                "recall_enabled": p.get("recall_enabled"),
             }
-            buckets = await store.list_memory_buckets(
-                limit=200,
-                include_raw_events=self.plugin.service.config.bool(
-                    "memory_injection.include_raw_events",
-                    False,
-                ),
-                include_archive=True,
+            for p in policies
+            if clean_text(p.get("window_scope"), 40) in topology_scopes
+        ]
+        policy_keys = {(p["window_scope"], p["window_id"]) for p in filtered_policies}
+        out_counts: dict[tuple[str, str], int] = {}
+        in_counts: dict[tuple[str, str], int] = {}
+        referenced_windows: set[tuple[str, str]] = set()
+        for r in filtered_rules:
+            if r["owner_id"]:
+                okey = (r["owner_scope"], r["owner_id"])
+                referenced_windows.add(okey)
+                out_counts[okey] = out_counts.get(okey, 0) + 1
+            if r["reader_id"]:
+                rkey = (r["reader_scope"], r["reader_id"])
+                referenced_windows.add(rkey)
+                in_counts[rkey] = in_counts.get(rkey, 0) + 1
+        for p in filtered_policies:
+            if p["window_id"]:
+                referenced_windows.add((p["window_scope"], p["window_id"]))
+
+        windows: list[dict[str, Any]] = []
+        seen_windows: set[tuple[str, str]] = set()
+        known_user_names: dict[str, str] = {}
+        for b in buckets:
+            scope = clean_text(b.get("scope"), 40)
+            tid = clean_text(b.get("target_id"), 160)
+            if scope == "private" and tid:
+                tname = clean_text(b.get("target_name"), 120)
+                if tname and tname != tid:
+                    known_user_names[tid] = tname
+        for b in buckets:
+            scope = clean_text(b.get("scope"), 40)
+            tid = clean_text(b.get("target_id"), 160)
+            if scope not in topology_scopes or not tid:
+                continue
+            key = (scope, tid)
+            is_bot_personal_only = bool(b.get("is_bot_personal_only"))
+            category = clean_text(b.get("window_category"), 40)
+            if not category:
+                category, is_system = store.classify_window_category(
+                    scope,
+                    tid,
+                    clean_text(b.get("sample_session_id"), 200),
+                    bot_personal_only=is_bot_personal_only,
+                )
+            else:
+                is_system = bool(b.get("is_system"))
+            if (is_bot_personal_only or category == "bot_personal_archive") and key not in referenced_windows:
+                continue
+            memory_count = int(b.get("memory_count") or 0)
+            searchable_count = int(b.get("searchable_count") or 0)
+            archived_count = int(b.get("archived_count") or 0)
+            display_name = clean_text(b.get("display_name"), 120) or store.friendly_window_display_name(
+                scope,
+                tid,
+                target_name=clean_text(b.get("target_name"), 120),
+                label=clean_text(b.get("label"), 120),
+                window_category=category,
+                known_user_names=known_user_names,
             )
-            windows: list[dict[str, Any]] = []
-            for b in buckets:
-                scope = clean_text(b.get("scope"), 40)
-                tid = clean_text(b.get("target_id"), 160)
-                if scope in topology_scopes and tid:
-                    windows.append({
-                        "scope": scope,
-                        "id": tid,
-                        "label": clean_text(b.get("label"), 120),
-                        "target_name": clean_text(b.get("target_name"), 120),
-                        "target_kind": clean_text(b.get("target_kind"), 40),
-                        "sample_session_id": clean_text(b.get("sample_session_id"), 200),
-                        "sample_group_id": clean_text(b.get("sample_group_id"), 120),
-                        "memory_count": b.get("memory_count", 0),
-                    })
-            rules = await store.list_acl_rules(enabled_only=False)
-            policies = await store.list_acl_policies()
+            windows.append({
+                "scope": scope,
+                "id": tid,
+                "label": clean_text(b.get("label"), 120),
+                "target_name": clean_text(b.get("target_name"), 120),
+                "display_name": display_name,
+                "target_kind": clean_text(b.get("target_kind"), 40),
+                "window_category": category,
+                "is_system": is_system,
+                "is_archived": searchable_count == 0 and archived_count > 0,
+                "searchable_count": searchable_count,
+                "sample_session_id": clean_text(b.get("sample_session_id"), 200),
+                "sample_group_id": clean_text(b.get("sample_group_id"), 120),
+                "memory_count": memory_count,
+                "has_custom_policy": key in policy_keys,
+                "rule_out_count": out_counts.get(key, 0),
+                "rule_in_count": in_counts.get(key, 0),
+            })
+            seen_windows.add(key)
+        for scope, tid in sorted(referenced_windows - seen_windows):
+            key = (scope, tid)
+            category, is_system = store.classify_window_category(scope, tid)
+            windows.append({
+                "scope": scope,
+                "id": tid,
+                "label": "",
+                "target_name": "",
+                "display_name": store.friendly_window_display_name(
+                    scope,
+                    tid,
+                    window_category=category,
+                    known_user_names=known_user_names,
+                ),
+                "target_kind": store._bucket_target_kind(scope, tid),
+                "window_category": category,
+                "is_system": is_system,
+                "is_archived": False,
+                "searchable_count": 0,
+                "sample_session_id": "",
+                "sample_group_id": tid if scope == "group" else "",
+                "memory_count": 0,
+                "has_custom_policy": key in policy_keys,
+                "rule_out_count": out_counts.get(key, 0),
+                "rule_in_count": in_counts.get(key, 0),
+            })
+        return {
+            "scope_control": scope_control,
+            "visibility_defaults": visibility_defaults,
+            "windows": windows,
+            "rules": filtered_rules,
+            "policies": filtered_policies,
+            "all_rules": rules,
+            "all_policies": policies,
+        }
+
+    async def acl_matrix(self):
+        """Return all windows, ACL rules, policies, effective verdicts and diagnostics in one shot."""
+        try:
+            snap = await self._load_acl_topology_snapshot()
+            eval_ctx = build_evaluation_context(
+                scope_control=snap["scope_control"],
+                visibility=snap["visibility_defaults"],
+                rules=snap["rules"],
+                policies=snap["policies"],
+                windows=snap["windows"],
+            )
+            effective_pairs, diagnostics = build_effective_matrix_and_diagnostics(
+                snap["windows"],
+                eval_ctx,
+            )
             return self._ok({
-                "scope_control": scope_control,
-                "windows": windows,
-                "rules": [
-                    {
-                        "id": clean_text(r.get("id"), 120),
-                        "owner_scope": clean_text(r.get("owner_scope"), 40),
-                        "owner_id": clean_text(r.get("owner_id"), 160),
-                        "reader_scope": clean_text(r.get("reader_scope"), 40),
-                        "reader_id": clean_text(r.get("reader_id"), 160),
-                        "effect": r.get("effect") or "allow",
-                        "enabled": bool(r.get("enabled", True)),
-                    }
-                    for r in rules
-                    if clean_text(r.get("owner_scope"), 40) in topology_scopes
-                    and clean_text(r.get("reader_scope"), 40) in topology_scopes
-                ],
-                "policies": [
-                    {
-                        "window_scope": clean_text(p.get("window_scope"), 40),
-                        "window_id": clean_text(p.get("window_id"), 160),
-                        "read_mode": p.get("read_mode") or ("blacklist" if clean_text(p.get("window_scope"), 40) == "group" else "whitelist"),
-                        "share_mode": p.get("share_mode") or ("blacklist" if clean_text(p.get("window_scope"), 40) == "group" else "whitelist"),
-                        "capture_enabled": p.get("capture_enabled"),
-                        "recall_enabled": p.get("recall_enabled"),
-                    }
-                    for p in policies
-                    if clean_text(p.get("window_scope"), 40) in topology_scopes
-                ],
+                "scope_control": snap["scope_control"],
+                "visibility_defaults": snap["visibility_defaults"],
+                "windows": snap["windows"],
+                "rules": snap["rules"],
+                "policies": snap["policies"],
+                "effective_pairs": effective_pairs,
+                "diagnostics": diagnostics,
             })
         except Exception as exc:
             return self._err(f"权限矩阵读取失败: {exc}", 500)
@@ -2018,7 +2241,7 @@ class PluginPageApi:
         if scope == "all":
             scope = ""
         records = await self.plugin.service.store.list_memories(
-            limit=max(limit * 2, 50),
+            limit=max(limit * 2, 50) if scope == "external" else limit,
             include_pending=False,
             query=query,
             memory_type="" if memory_types else requested_type,
@@ -2347,6 +2570,238 @@ class PluginPageApi:
         ok = await self.plugin.service.store.delete_acl_rule(clean_text(payload.get("id"), 120))
         return self._ok({"deleted": ok})
 
+    async def acl_explain(self):
+        """Explain step-by-step why reader can or cannot read memories from owner."""
+        owner_scope = clean_text(request.args.get("owner_scope", ""), 40)
+        owner_id = clean_text(request.args.get("owner_id", ""), 160)
+        reader_scope = clean_text(request.args.get("reader_scope", ""), 40)
+        reader_id = clean_text(request.args.get("reader_id", ""), 160)
+        error = self._acl_window_error(owner_scope, owner_id) or self._acl_window_error(reader_scope, reader_id)
+        if error:
+            return self._err(error, 400)
+        snap = await self._load_acl_topology_snapshot()
+        eval_ctx = build_evaluation_context(
+            scope_control=snap["scope_control"],
+            visibility=snap["visibility_defaults"],
+            rules=snap["all_rules"],
+            policies=snap["all_policies"],
+            windows=snap["windows"],
+        )
+        verdict = evaluate_window_access(owner_scope, owner_id, reader_scope, reader_id, eval_ctx)
+        return self._ok(verdict.as_explain_dict())
+
+    async def acl_policy_delete(self):
+        """Delete a custom per-window ACL policy so the window inherits scope defaults again."""
+        payload = await self._json()
+        window_scope = clean_text(payload.get("scope") or payload.get("window_scope"), 40)
+        window_id = clean_text(payload.get("id") or payload.get("window_id"), 160)
+        error = self._acl_window_error(window_scope, window_id)
+        if error:
+            return self._err(error, 400)
+        deleted = await self.plugin.service.store.delete_acl_policy(window_scope, window_id)
+        return self._ok({"deleted": deleted, "window_scope": window_scope, "window_id": window_id})
+
+    async def acl_batch(self):
+        """Preview (dry_run=true) or atomically apply a batch of ACL rule/policy mutations."""
+        payload = await self._json()
+        dry_run = self._bool(payload.get("dry_run"), True)
+        raw_upserts = payload.get("upsert_rules") or []
+        raw_deletes = payload.get("delete_rule_ids") or []
+        raw_pol_upserts = payload.get("upsert_policies") or []
+        raw_pol_deletes = payload.get("delete_policies") or []
+        if not all(isinstance(x, list) for x in (raw_upserts, raw_deletes, raw_pol_upserts, raw_pol_deletes)):
+            return self._err("batch fields must be arrays", 400)
+        if len(raw_upserts) + len(raw_deletes) + len(raw_pol_upserts) + len(raw_pol_deletes) > 200:
+            return self._err("batch size exceeds 200 operations", 400)
+
+        upsert_rules: list[dict[str, Any]] = []
+        for item in raw_upserts:
+            if not isinstance(item, dict):
+                return self._err("invalid upsert_rules item", 400)
+            os_ = clean_text(item.get("owner_scope"), 40)
+            oid = clean_text(item.get("owner_id"), 160)
+            rs_ = clean_text(item.get("reader_scope"), 40)
+            rid = clean_text(item.get("reader_id"), 160)
+            error = self._acl_window_error(os_, oid) or self._acl_window_error(rs_, rid)
+            if error:
+                return self._err(error, 400)
+            if os_ == rs_ and oid == rid:
+                return self._err("same window does not need ACL", 400)
+            upsert_rules.append({
+                "owner_scope": os_,
+                "owner_id": oid,
+                "reader_scope": rs_,
+                "reader_id": rid,
+                "effect": self._acl_effect(item.get("effect")),
+                "enabled": self._bool(item.get("enabled"), True),
+                "note": clean_text(item.get("note"), 300),
+            })
+
+        delete_rule_ids = [clean_text(rid, 120) for rid in raw_deletes if clean_text(rid, 120)]
+
+        upsert_policies: list[dict[str, Any]] = []
+        for item in raw_pol_upserts:
+            if not isinstance(item, dict):
+                return self._err("invalid upsert_policies item", 400)
+            ws = clean_text(item.get("window_scope") or item.get("scope"), 40)
+            wid = clean_text(item.get("window_id") or item.get("id"), 160)
+            error = self._acl_window_error(ws, wid)
+            if error:
+                return self._err(error, 400)
+            pol_item: dict[str, Any] = {
+                "window_scope": ws,
+                "window_id": wid,
+                "read_mode": self._acl_mode(item.get("read_mode")),
+                "share_mode": self._acl_mode(item.get("share_mode")),
+            }
+            for key in ("capture_enabled", "recall_enabled"):
+                if key in item:
+                    value = item.get(key)
+                    if value is not None and not isinstance(value, (bool, int, str)):
+                        return self._err(f"{key} must be a boolean or null", 400)
+                    pol_item[key] = value
+            upsert_policies.append(pol_item)
+
+        delete_policies: list[dict[str, str]] = []
+        for item in raw_pol_deletes:
+            if not isinstance(item, dict):
+                return self._err("invalid delete_policies item", 400)
+            ws = clean_text(item.get("window_scope") or item.get("scope"), 40)
+            wid = clean_text(item.get("window_id") or item.get("id"), 160)
+            error = self._acl_window_error(ws, wid)
+            if error:
+                return self._err(error, 400)
+            delete_policies.append({"window_scope": ws, "window_id": wid})
+
+        snap = await self._load_acl_topology_snapshot()
+        before_ctx = build_evaluation_context(
+            scope_control=snap["scope_control"],
+            visibility=snap["visibility_defaults"],
+            rules=snap["all_rules"],
+            policies=snap["all_policies"],
+            windows=snap["windows"],
+        )
+
+        # Simulate post-batch rules & policies in memory to compute exact effective diff.
+        del_id_set = set(delete_rule_ids)
+        sim_rules_by_pair: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+        deleted_rule_details: list[dict[str, Any]] = []
+        for existing in snap["all_rules"]:
+            rid_str = clean_text(existing.get("id"), 120)
+            if rid_str in del_id_set:
+                deleted_rule_details.append(existing)
+                continue
+            key = (
+                clean_text(existing.get("owner_scope"), 40),
+                clean_text(existing.get("owner_id"), 160),
+                clean_text(existing.get("reader_scope"), 40),
+                clean_text(existing.get("reader_id"), 160),
+            )
+            sim_rules_by_pair[key] = dict(existing)
+        for item in upsert_rules:
+            key = (item["owner_scope"], item["owner_id"], item["reader_scope"], item["reader_id"])
+            prev = sim_rules_by_pair.get(key)
+            sim_rules_by_pair[key] = {**item, "id": (prev or {}).get("id", "preview")}
+
+        sim_pol_by_key: dict[tuple[str, str], dict[str, Any]] = {
+            (clean_text(p.get("window_scope"), 40), clean_text(p.get("window_id"), 160)): dict(p)
+            for p in snap["all_policies"]
+        }
+        for item in delete_policies:
+            sim_pol_by_key.pop((item["window_scope"], item["window_id"]), None)
+        for item in upsert_policies:
+            key = (item["window_scope"], item["window_id"])
+            base = sim_pol_by_key.get(key) or self.plugin.service.store._default_acl_policy(key[0], key[1])
+            merged = dict(base)
+            if item.get("read_mode"):
+                merged["read_mode"] = item["read_mode"]
+            if item.get("share_mode"):
+                merged["share_mode"] = item["share_mode"]
+            if "capture_enabled" in item:
+                merged["capture_enabled"] = self.plugin.service.store._normalize_acl_feature_override(item["capture_enabled"])
+            if "recall_enabled" in item:
+                merged["recall_enabled"] = self.plugin.service.store._normalize_acl_feature_override(item["recall_enabled"])
+            sim_pol_by_key[key] = merged
+
+        after_ctx = build_evaluation_context(
+            scope_control=snap["scope_control"],
+            visibility=snap["visibility_defaults"],
+            rules=list(sim_rules_by_pair.values()),
+            policies=list(sim_pol_by_key.values()),
+            windows=snap["windows"],
+        )
+
+        # Compute before/after affected pairs across all real windows + touched windows.
+        win_name_map = {
+            (w["scope"], w["id"]): w.get("display_name") or w.get("target_name") or w["id"]
+            for w in snap["windows"]
+        }
+        candidate_windows: set[tuple[str, str]] = {
+            (w["scope"], w["id"]) for w in snap["windows"] if not w.get("is_system")
+        }
+        for item in upsert_rules:
+            candidate_windows.add((item["owner_scope"], item["owner_id"]))
+            candidate_windows.add((item["reader_scope"], item["reader_id"]))
+        for item in deleted_rule_details:
+            candidate_windows.add((clean_text(item.get("owner_scope"), 40), clean_text(item.get("owner_id"), 160)))
+            candidate_windows.add((clean_text(item.get("reader_scope"), 40), clean_text(item.get("reader_id"), 160)))
+        for item in upsert_policies:
+            candidate_windows.add((item["window_scope"], item["window_id"]))
+        for item in delete_policies:
+            candidate_windows.add((item["window_scope"], item["window_id"]))
+
+        affected_pairs: list[dict[str, Any]] = []
+        cand_list = sorted(candidate_windows)
+        for os_, oid in cand_list:
+            for rs_, rid in cand_list:
+                if (os_, oid) == (rs_, rid):
+                    continue
+                vb = evaluate_window_access(os_, oid, rs_, rid, before_ctx)
+                va = evaluate_window_access(os_, oid, rs_, rid, after_ctx)
+                if vb.effective_allowed != va.effective_allowed or vb.effective_state != va.effective_state:
+                    affected_pairs.append({
+                        "owner_scope": os_,
+                        "owner_id": oid,
+                        "owner_name": win_name_map.get((os_, oid), oid),
+                        "reader_scope": rs_,
+                        "reader_id": rid,
+                        "reader_name": win_name_map.get((rs_, rid), rid),
+                        "before_allowed": vb.effective_allowed,
+                        "after_allowed": va.effective_allowed,
+                        "before_state": vb.effective_state,
+                        "after_state": va.effective_state,
+                        "before_reason_zh": vb.reason_zh,
+                        "after_reason_zh": va.reason_zh,
+                    })
+
+        preview = {
+            "dry_run": dry_run,
+            "applied": False,
+            "summary": {
+                "upsert_rules": len(upsert_rules),
+                "delete_rules": len(deleted_rule_details),
+                "upsert_policies": len(upsert_policies),
+                "delete_policies": len(delete_policies),
+                "effective_access_changes": sum(
+                    1 for item in affected_pairs if item["before_allowed"] != item["after_allowed"]
+                ),
+                "affected_pair_count": len(affected_pairs),
+            },
+            "affected_pairs": affected_pairs[:80],
+        }
+        if dry_run:
+            return self._ok(preview)
+
+        applied = await self.plugin.service.store.apply_acl_batch(
+            upsert_rules=upsert_rules,
+            delete_rule_ids=delete_rule_ids,
+            upsert_policies=upsert_policies,
+            delete_policies=delete_policies,
+        )
+        preview["applied"] = True
+        preview["result"] = applied
+        return self._ok(preview)
+
     async def search(self):
         payload = await self._json()
         query = clean_text(payload.get("query"), 500)
@@ -2662,7 +3117,7 @@ class PluginPageApi:
                     "embedding_provider_id": str(config.get("retrieval.embedding_provider_id", "") or ""),
                     "embedding_candidate_limit": config.int("retrieval.embedding_candidate_limit", 1200),
                     "embedding_top_k": config.int("retrieval.embedding_top_k", 32),
-                    "embedding_score_threshold": config.float("retrieval.embedding_score_threshold", 0.34),
+                    "embedding_score_threshold": config.float("retrieval.embedding_score_threshold", 0.30),
                     "embedding_weight": config.float("retrieval.embedding_weight", 0.55),
                     "embedding_timeout_ms": config.int("retrieval.embedding_timeout_ms", 2000),
                     "embedding_max_text_chars": config.int("retrieval.embedding_max_text_chars", 1200),
@@ -2830,7 +3285,7 @@ class PluginPageApi:
             "rerank_timeout_ms": max(0, self._int(payload.get("rerank_timeout_ms"), 2000)),
             "embedding_candidate_limit": max(1, self._int(payload.get("embedding_candidate_limit"), 1200)),
             "embedding_top_k": max(1, self._int(payload.get("embedding_top_k"), 32)),
-            "embedding_score_threshold": max(0.0, min(1.0, self._float(payload.get("embedding_score_threshold"), 0.34))),
+            "embedding_score_threshold": max(0.0, min(1.0, self._float(payload.get("embedding_score_threshold"), 0.30))),
             "embedding_weight": max(0.0, min(2.0, self._float(payload.get("embedding_weight"), 0.55))),
             "embedding_timeout_ms": max(0, self._int(payload.get("embedding_timeout_ms"), 2000)),
             "embedding_max_text_chars": max(200, self._int(payload.get("embedding_max_text_chars"), 1200)),
@@ -2966,7 +3421,42 @@ class PluginPageApi:
             if key not in values or not isinstance(item_schema, dict):
                 continue
             target[key] = self._coerce_config_value(values.get(key), item_schema)
-        self._write_plugin_config({module: target})
+        if module == "performance":
+            from .core.performance_tuning import (
+                SQLITE_SENTINELS,
+                build_performance_config_updates,
+            )
+
+            next_profile = clean_text(target.get("profile"), 32).lower() or None
+            sqlite_overrides: dict[str, Any] = {}
+            for full_key in SQLITE_SENTINELS:
+                field_name = full_key.split(".", 1)[1]
+                if field_name in values:
+                    sqlite_overrides[full_key] = target.get(field_name)
+            try:
+                updated_full, _plan = build_performance_config_updates(
+                    raw,
+                    profile=next_profile,
+                    overrides=sqlite_overrides if sqlite_overrides else None,
+                    preserve_overrides=True,
+                )
+            except ValueError as exc:
+                return self._err(str(exc), 400)
+            changed_sections = {
+                sec: updated_full[sec]
+                for sec in ("performance", "retrieval_advanced", "memory_injection", "maintenance", "startup")
+                if sec in updated_full
+            }
+            self._write_plugin_config(changed_sections)
+        else:
+            self._write_plugin_config({module: target})
+        if module in {"performance", "retrieval_advanced", "memory_injection", "maintenance", "startup"}:
+            refresher = getattr(self.plugin.service, "refresh_performance_tuning", None)
+            if callable(refresher):
+                try:
+                    refresher()
+                except Exception:
+                    pass
         return self._ok(
             {
                 "module": module,
@@ -3153,6 +3643,7 @@ class PluginPageApi:
             "plugin_name": COMPANION_PLUGIN_ID,
             "daily_plan_enabled": value["features"]["daily_plan_enabled"],
             "detail_enabled": value["features"]["detail_enhancement_enabled"],
+            "role_state_managed": snapshot.role_state_managed,
             "bridge_available": value["coordination"]["available"],
             "bridge_state": value["coordination"]["state"],
             "bridge_reason": value["coordination"]["reason_code"],
@@ -4218,6 +4709,42 @@ class PluginPageApi:
             "stop_reason": state.get("stop_reason", ""),
         }})
 
+    async def db_health(self):
+        """Return read-only database size, vector precision, FTS, and vacuum health."""
+        if not self._is_bound_dashboard_admin():
+            return self._admin_required_response()
+        health = await self.plugin.service.database_health_snapshot()
+        return self._ok({"health": health})
+
+    async def db_optimize(self):
+        """Run one-click database slimming: precision transcode, orphan cleanup, vacuum, optimize."""
+        if self._dashboard_admin_state() != "allowed":
+            return self._admin_required_response()
+        payload = await self._json()
+        raw_precision = clean_text(payload.get("target_precision") or payload.get("vector_precision"), 32).lower()
+        if raw_precision and raw_precision not in {"float32", "float16"}:
+            return self._err("target_precision 必须为 float32 或 float16", 400)
+        transcode_limit = max(0, min(100000, self._int(payload.get("transcode_limit"), 20000)))
+        run_full_vacuum = bool(payload.get("run_full_vacuum", False))
+        result = await self.plugin.service.optimize_and_shrink_database(
+            target_precision=raw_precision,
+            transcode_limit=transcode_limit,
+            run_full_vacuum=run_full_vacuum,
+        )
+        if isinstance(result, dict) and result.get("ok") is False:
+            error_code = str(result.get("error_code") or "db_optimize_failed")
+            status = 409 if error_code == "db_optimize_in_progress" else 400
+            return self._err(
+                str(result.get("error") or "数据库瘦身未能完成"),
+                status,
+                extra={
+                    "error_code": error_code,
+                    "disk_preflight": result.get("disk_preflight"),
+                    "data": result,
+                },
+            )
+        return self._ok({"data": result})
+
     async def maintenance(self):
         result = await self.plugin.service.sleep_maintenance(reason="page_maintenance")
         return self._ok({"data": result})
@@ -4279,6 +4806,38 @@ class PluginPageApi:
         result = await self.plugin.service.migrator.repair_imported_content(
             configured_path=str(resolved) if resolved else ""
         )
+        return self._ok({"data": result})
+
+    async def repair_group_names(self):
+        """Preview (dry_run=true) or safely backfill legacy stringified Group display names."""
+        payload = await self._json()
+        dry_run = self._bool(payload.get("dry_run"), True)
+        store = self.plugin.service.store
+        if dry_run:
+            result = await store.repair_dirty_group_names(dry_run=True)
+            return self._ok({"data": result})
+        preview = await store.repair_dirty_group_names(dry_run=True)
+        if int(preview.get("total_candidates") or 0) <= 0:
+            return self._ok(
+                {
+                    "data": {
+                        **preview,
+                        "dry_run": False,
+                        "applied": False,
+                        "updated_total": 0,
+                    }
+                }
+            )
+        backup_file = ""
+        if self._bool(payload.get("backup"), True):
+            backup_fn = getattr(store, "backup_async", None)
+            if callable(backup_fn):
+                raw_backup = str(await backup_fn() or "").strip()
+                if raw_backup:
+                    backup_file = Path(raw_backup).name
+        result = await store.repair_dirty_group_names(dry_run=False)
+        if backup_file:
+            result["backup_file"] = backup_file
         return self._ok({"data": result})
 
     async def clear_all(self):
@@ -4398,26 +4957,72 @@ class PluginPageApi:
         roots.append(Path(__file__).resolve().parent)
         return tuple(roots)
 
+    @staticmethod
+    def _strip_path_input(raw: Any) -> str:
+        text = clean_text(raw, 1000)
+        while len(text) >= 2 and (
+            (text[0] == text[-1] and text[0] in {'"', "'"})
+            or (text[0] == "“" and text[-1] == "”")
+            or (text[0] == "‘" and text[-1] == "’")
+        ):
+            text = text[1:-1].strip()
+        if text.lower().startswith("file:///"):
+            rest = text[8:]
+            text = rest if _WINDOWS_ABSOLUTE_PATH.match(rest) else ("/" + rest.lstrip("/"))
+        elif text.lower().startswith("file://"):
+            text = text[7:]
+        return text.strip()
+
+    def _allowed_root_display_paths(self) -> list[str]:
+        display: list[str] = []
+        for root in self._page_allowed_roots():
+            try:
+                label = str(root.expanduser().resolve(strict=False))
+            except OSError:
+                continue
+            if label not in display:
+                display.append(label)
+        return display
+
+    def _allowed_import_roots_payload(self) -> dict[str, Any]:
+        data_dir = self._page_data_dir()
+        resolved_data: Path | None = None
+        if data_dir is not None:
+            try:
+                resolved_data = data_dir.expanduser().resolve(strict=False)
+            except OSError:
+                resolved_data = data_dir
+        return {
+            "memory_data_dir": str(resolved_data) if resolved_data is not None else "",
+            "portable_export_dir": str(resolved_data / "exports") if resolved_data is not None else "",
+            "plugin_data_dir": str(resolved_data.parent) if resolved_data is not None else "",
+            "roots": self._allowed_root_display_paths(),
+        }
+
     def _resolve_page_path(self, raw: Any) -> tuple[Path | None, str]:
         """把调用方给的路径解析成允许根内的绝对路径。
 
         返回 (路径, 错误说明)：空输入返回 (None, "")，表示"用插件自己的默认配置"，
-        其余任何越界、含 ".."、解析失败的情况都返回错误说明。
+        其余任何越界、含 ".."、解析失败的情况都返回包含允许目录指引的错误说明。
         """
-        text = clean_text(raw, 1000)
+        text = self._strip_path_input(raw)
         if not text:
             return None, ""
+        allowed_hint = "；".join(self._allowed_root_display_paths()[:2]) or "插件数据目录"
         if sys.platform != "win32" and _WINDOWS_ABSOLUTE_PATH.match(text):
             # 非 Windows 平台上 Path("C:\\...") 会被当成相对路径拼到当前目录，
             # 绕过允许根检查；Windows 绝对路径一律按"逃逸出数据目录"拒绝。
-            return None, "path is outside the plugin data directory"
+            return (
+                None,
+                f"路径（path）为 Windows 本地路径，超出当前服务器允许的插件数据目录范围；请先将文件上传到以下目录后重试：{allowed_hint}",
+            )
         normalized = text.replace(chr(92), "/")
         if ".." in Path(normalized).parts:
-            return None, "path must not contain .."
+            return None, "路径（path）不能包含上级目录跳转（..），请填写允许目录内的完整路径"
         try:
             resolved = Path(text).expanduser().resolve(strict=False)
         except OSError as exc:
-            return None, f"path cannot be resolved: {clean_text(exc, 120)}"
+            return None, f"路径（path）无法解析：{clean_text(exc, 120)}"
         for root in self._page_allowed_roots():
             try:
                 base = root.expanduser().resolve(strict=False)
@@ -4425,7 +5030,10 @@ class PluginPageApi:
                 continue
             if resolved == base or base in resolved.parents:
                 return resolved, ""
-        return None, "path is outside the plugin data directory"
+        return (
+            None,
+            f"路径（path）超出允许的插件数据目录范围，请将文件放到以下目录后再填写路径：{allowed_hint}",
+        )
 
     async def import_preview(self):
         resolved, error = self._resolve_page_path(request.args.get("path", ""))
@@ -4511,8 +5119,19 @@ class PluginPageApi:
 
     def _load_config_schema(self) -> dict[str, Any]:
         path = Path(__file__).with_name("_conf_schema.json")
+        try:
+            stat = path.stat()
+            cache_key = (str(path), stat.st_mtime_ns, stat.st_size)
+        except OSError:
+            cache_key = None
+        cached = getattr(self, "_config_schema_cache", None)
+        if cache_key is not None and isinstance(cached, tuple) and cached[0] == cache_key:
+            return cached[1]
         data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
+        result = data if isinstance(data, dict) else {}
+        if cache_key is not None:
+            self._config_schema_cache = (cache_key, result)
+        return result
 
     def _schema_config_values(self, schema: dict[str, Any]) -> dict[str, dict[str, Any]]:
         result: dict[str, dict[str, Any]] = {}
