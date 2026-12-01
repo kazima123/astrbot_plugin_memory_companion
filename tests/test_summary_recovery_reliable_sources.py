@@ -69,7 +69,13 @@ async def test_recover_existing_reliable_sources_without_duplicated_target_metad
     assert {row["event_type"] for row in rows} == {"user_message", "bot_response"}
     assert all(row["object_id"] == ctx.current_target_id for row in rows)
     target_keys = {"user_id", "participant_user_id", "group_id", "source_group_id"}
-    assert all(target_keys.isdisjoint(json.loads(row["metadata"])) for row in rows)
+    # Older capture projections stored the target only in object_id. Keep the
+    # real capture rows and ledger but recreate the earlier metadata shape.
+    for row in rows:
+        row["metadata"] = json.dumps({
+            key: value for key, value in json.loads(row["metadata"]).items() if key not in target_keys
+        })
+        service.store._conn.execute("UPDATE timeline SET metadata=? WHERE id=?", (row["metadata"], row["id"]))
 
     window = await service.store.unsummarized_timeline_window(
         session_id=ctx.session_id, scope=scope, limit=10, exclude_assigned=True,
