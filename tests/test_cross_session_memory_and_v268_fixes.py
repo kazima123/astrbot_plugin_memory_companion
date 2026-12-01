@@ -60,8 +60,12 @@ class _QueuedProvider:
     def __init__(self, responses: list[dict | Exception]):
         self.responses = list(responses)
         self.calls: list[dict] = []
+        self.grounding_calls: list[dict] = []
 
     async def text_chat(self, **kwargs):
+        if kwargs.get("system_prompt", "").startswith("你是独立的记忆事实核对员。"):
+            self.grounding_calls.append(kwargs)
+            return SimpleNamespace(completion_text='{"supported":true,"issues":[]}')
         self.calls.append(kwargs)
         item = self.responses.pop(0)
         if isinstance(item, Exception):
@@ -247,7 +251,7 @@ class CrossSessionMemoryAndV268FixesTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("normal", summarizer.summary_quality(normalized))
 
     async def test_style_warning_triggers_single_repair_and_never_hides_in_pending(self) -> None:
-        service = self.make_service()
+        service = self.make_service({"memory_summary": {"max_retries": 4}})
         ctx = SessionContext(
             session_id="onebot_qq:GroupMessage:g_main",
             scope="group",
@@ -293,6 +297,7 @@ class CrossSessionMemoryAndV268FixesTests(unittest.IsolatedAsyncioTestCase):
         memory_id = await service.maybe_summarize_session(ctx)
         self.assertTrue(memory_id)
         self.assertEqual(2, len(provider.calls))
+        self.assertEqual(2, len(provider.grounding_calls))
         record = await service.store.get_memory(memory_id)
         self.assertIsNotNone(record)
         self.assertEqual("auto", record.review_status)
@@ -300,7 +305,7 @@ class CrossSessionMemoryAndV268FixesTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("小思", record.content)
 
     async def test_unrepaired_style_warning_still_lands_as_auto_not_pending(self) -> None:
-        service = self.make_service()
+        service = self.make_service({"memory_summary": {"max_retries": 4}})
         ctx = SessionContext(
             session_id="onebot_qq:GroupMessage:g_style",
             scope="group",
@@ -345,6 +350,7 @@ class CrossSessionMemoryAndV268FixesTests(unittest.IsolatedAsyncioTestCase):
         memory_id = await service.maybe_summarize_session(ctx)
         self.assertTrue(memory_id)
         self.assertEqual(2, len(provider.calls))
+        self.assertEqual(2, len(provider.grounding_calls))
         record = await service.store.get_memory(memory_id)
         self.assertIsNotNone(record)
         self.assertEqual("auto", record.review_status)
@@ -615,6 +621,7 @@ class CrossSessionMemoryAndV268FixesTests(unittest.IsolatedAsyncioTestCase):
             user_id="u1",
             group_id="g_other",
             bot_id="b1",
+            persona_id="persona-main",
             message_text="继续聊",
         )
         ctx_text = await service._recent_cross_window_context(other_group_ctx)
@@ -627,6 +634,7 @@ class CrossSessionMemoryAndV268FixesTests(unittest.IsolatedAsyncioTestCase):
             platform="onebot_qq",
             user_id="u1",
             bot_id="b1",
+            persona_id="persona-main",
             message_text="继续聊",
         )
         priv_text = await service._recent_cross_window_context(private_ctx)
@@ -640,6 +648,7 @@ class CrossSessionMemoryAndV268FixesTests(unittest.IsolatedAsyncioTestCase):
             user_id="u1",
             group_id="g_work",
             bot_id="b1",
+            persona_id="persona-main",
             message_text="继续聊",
         )
         self.assertEqual("", await service._recent_cross_window_context(work_group_ctx))
@@ -701,6 +710,7 @@ class CrossSessionMemoryAndV268FixesTests(unittest.IsolatedAsyncioTestCase):
             user_id="u_target",
             group_id="g2",
             bot_id="b1",
+            persona_id="persona-main",
             message_text="继续说",
         )
         g2_text = await service._recent_cross_window_context(g2_ctx)
@@ -716,6 +726,7 @@ class CrossSessionMemoryAndV268FixesTests(unittest.IsolatedAsyncioTestCase):
             platform="onebot_qq",
             user_id="u_target",
             bot_id="b1",
+            persona_id="persona-main",
             message_text="刚才群里那个方案",
         )
         priv_text = await service._recent_cross_window_context(priv_ctx)
@@ -742,6 +753,7 @@ class CrossSessionMemoryAndV268FixesTests(unittest.IsolatedAsyncioTestCase):
             user_id="u1",
             group_id="g2",
             bot_id="b1",
+            persona_id="persona-main",
             message_text="把刚才私聊的内容带到群里继续说吧。",
         )
         self.assertTrue(service._message_explicitly_shares_private_context(ctx.message_text))
@@ -1235,6 +1247,7 @@ class CrossSessionMemoryAndV268FixesTests(unittest.IsolatedAsyncioTestCase):
         service._summary_provider_attempts = attempts
         summary_id = await service.maybe_summarize_session(group_ctx)
         self.assertTrue(summary_id)
+        self.assertEqual(1, len(provider.grounding_calls))
         summary_rec = await service.store.get_memory(summary_id)
         self.assertEqual("auto", summary_rec.review_status)
         self.assertEqual("stable_memory", summary_rec.lifecycle)
@@ -1495,6 +1508,7 @@ class CrossSessionMemoryAndV268FixesTests(unittest.IsolatedAsyncioTestCase):
         memory_id = await service.maybe_summarize_session(ctx)
         self.assertTrue(memory_id)
         self.assertEqual(2, len(provider.calls))
+        self.assertEqual(1, len(provider.grounding_calls))
         record = await service.store.get_memory(memory_id)
         self.assertIsNotNone(record)
         self.assertEqual("auto", record.review_status)
@@ -1503,7 +1517,7 @@ class CrossSessionMemoryAndV268FixesTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_reverse_order_dedupe_backfills_sender_name_and_case_insensitive_platform(self) -> None:
         service = self.make_service()
-        # Reverse order: source-capture.v1 commits first (no sender_name), then observer runs.
+        # Reverse order: the reliable original commits first, then the observer runs.
         ctx_rev = SessionContext(
             session_id="onebot_qq:GroupMessage:g_rev",
             scope="group",
@@ -1617,6 +1631,7 @@ class CrossSessionMemoryAndV268FixesTests(unittest.IsolatedAsyncioTestCase):
             user_id="u1",
             group_id="g_dest",
             bot_id="b1",
+            persona_id="persona-main",
             message_text="继续说",
         )
         context = await service._recent_cross_window_context(ctx)

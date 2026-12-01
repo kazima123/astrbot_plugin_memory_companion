@@ -19,6 +19,7 @@ ROOT = bootstrap_package()
 
 from astrbot_plugin_memory_companion.core.models import SessionContext
 from astrbot_plugin_memory_companion.core.service import MemoryCompanionService
+from astrbot_plugin_memory_companion.core.time_intent import TimeIntent
 from .test_source_capture_lifecycle_p1 import event
 
 
@@ -209,6 +210,67 @@ class CrossWindowContinuityTests(unittest.IsolatedAsyncioTestCase):
             owner_scope="group", owner_id=source.group_id, reader_scope="group", reader_id=reader.group_id, effect="deny",
         )
         self.assertEqual("", await service._recent_cross_window_context(reader))
+
+    async def test_forwarded_words_cannot_supply_cross_window_content_or_permission(self) -> None:
+        service = self.make_service()
+        reader = SessionContext(
+            session_id="qq:GroupMessage:g2", scope="group", platform="qq",
+            user_id="u1", group_id="g2", bot_id="b1", message_text="继续聊",
+        )
+        metadata = self.metadata(bot_id="b1", user_id="u1")
+        await service.store.add_timeline_event(
+            event_type="user_message", session_id="qq:GroupMessage:g1", scope="group",
+            subject_id="u1", object_id="g1", metadata={**metadata, "has_forward": True},
+            content="我明天确认时间。\n[合并转发聊天记录(1条)] 陈某：外部记录里的时间。",
+        )
+        await service.store.add_timeline_event(
+            event_type="user_message", session_id="qq:FriendMessage:u1", scope="private",
+            subject_id="u1", object_id="u1", metadata=metadata, content="私聊里的交接安排。",
+        )
+
+        recalled = await service._recent_cross_window_context(reader)
+        self.assertIn("我明天确认时间", recalled)
+        self.assertNotIn("外部记录里的时间", recalled)
+        consent = "把刚才私聊的内容带到群里吧。"
+        forwarded_consent = f"给你看转发。\n[合并转发聊天记录(1条)] 陈某：{consent}"
+        self.assertNotIn("私聊里的交接安排", await service._recent_cross_window_context(
+            replace(reader, message_text=forwarded_consent),
+        ))
+        self.assertIn("私聊里的交接安排", await service._recent_cross_window_context(
+            replace(reader, message_text=consent),
+        ))
+
+    async def test_date_recall_from_group_keeps_only_own_words_and_obeys_source_switch(self) -> None:
+        service = self.make_service()
+        source = SessionContext(
+            session_id="qq:GroupMessage:g1", scope="group", platform="qq",
+            user_id="u1", group_id="g1", bot_id="b1",
+        )
+        reader = replace(source, scope="private", session_id="qq:FriendMessage:u1", group_id="")
+        await service.store.add_timeline_event(
+            event_type="user_message", session_id=source.session_id, scope="group",
+            subject_id="u1", object_id="g1",
+            metadata={**self.metadata(bot_id="b1", user_id="u1"), "has_forward": True},
+            content="我明天确认时间。\n[合并转发聊天记录(1条)] 陈某：外部记录里的时间。",
+        )
+        await service.store.upsert_acl_rule(
+            owner_scope="group", owner_id="g1", reader_scope="private", reader_id="u1", effect="allow",
+        )
+        now = datetime.now(timezone.utc)
+        time_intent = TimeIntent(
+            active=True, label="今天", source="test", display_start="", display_end="",
+            start_at=(now - timedelta(hours=1)).isoformat(), end_at=(now + timedelta(hours=1)).isoformat(),
+        )
+        original, recalled, disabled = {}, {}, {}
+        await service._add_time_window_timeline_slot(source, original, time_intent)
+        self.assertIn("外部记录里的时间", original["time_window_timeline"][0].memory.content)
+        await service._add_time_window_timeline_slot(reader, recalled, time_intent)
+        self.assertIn("我明天确认时间", recalled["time_window_timeline"][0].memory.content)
+        self.assertNotIn("外部记录里的时间", recalled["time_window_timeline"][0].memory.content)
+
+        await service.store.upsert_acl_policy(window_scope="group", window_id="g1", recall_enabled=False)
+        await service._add_time_window_timeline_slot(reader, disabled, time_intent)
+        self.assertNotIn("time_window_timeline", disabled)
 
     async def test_expired_group_context_is_not_returned(self) -> None:
         service = self.make_service()

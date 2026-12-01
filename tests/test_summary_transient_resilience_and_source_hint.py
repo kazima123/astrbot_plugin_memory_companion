@@ -220,7 +220,8 @@ class SummaryTransientResilienceTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(memory_id)
         batch = self.batches()[0]
         self.assertEqual("completed", batch["state"])
-        self.assertEqual(1, batch["automatic_calls"])
+        self.assertEqual(1, len(provider.grounding_calls))
+        self.assertEqual(2, batch["automatic_calls"])
         self.assertEqual("", batch["retry_reason"])
 
     async def test_empty_fallback_inherits_astrbot_global_fallback_chain_and_fails_over(self) -> None:
@@ -269,9 +270,10 @@ class SummaryTransientResilienceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(1, len(primary.calls))
         self.assertEqual(1, len(fallback_1.calls))
         self.assertEqual(1, len(fallback_2.calls))
+        self.assertEqual(1, len(fallback_2.grounding_calls))
         batch = self.batches()[0]
         self.assertEqual("completed", batch["state"])
-        self.assertEqual(1, batch["automatic_calls"])
+        self.assertEqual(2, batch["automatic_calls"])
 
     async def test_explicit_fallback_provider_does_not_inject_host_fallbacks(self) -> None:
         primary = _NamedProvider("p-main", [])
@@ -350,9 +352,10 @@ class SummaryTransientResilienceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(1, len(p2.calls))
         self.assertEqual(1, len(p3.calls))
         self.assertEqual(1, len(p4.calls))
+        self.assertEqual(1, len(p4.grounding_calls))
         batch = self.batches()[0]
         self.assertEqual("completed", batch["state"])
-        self.assertEqual(2, batch["automatic_calls"])
+        self.assertEqual(3, batch["automatic_calls"])
 
     async def test_transient_fallback_still_counts_toward_hourly_budget(self) -> None:
         event_id = await self.seed_event()
@@ -383,8 +386,9 @@ class SummaryTransientResilienceTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.service.maybe_summarize_session(self.ctx))
 
         self.assertEqual(2, len(provider.calls))
+        self.assertEqual(1, len(provider.grounding_calls))
         batch = self.batches()[0]
-        self.assertEqual(("completed", 1), (batch["state"], batch["automatic_calls"]))
+        self.assertEqual(("completed", 2), (batch["state"], batch["automatic_calls"]))
         self.assertFalse(await self.service.store.summary_budget_available(self.ctx.session_id, 2))
 
 
